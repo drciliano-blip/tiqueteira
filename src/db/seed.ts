@@ -9,6 +9,9 @@
  * Dados propositalmente feios: evento esgotado, evento cancelado, pedidos
  * expirados, reembolso parcial, chargeback. Seed bonito demais esconde bug.
  */
+import { rm } from 'node:fs/promises';
+import { resolve } from 'node:path';
+
 import { config } from 'dotenv';
 import { eq, sql as sqlOp } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/postgres-js';
@@ -645,10 +648,30 @@ async function seed() {
     },
   ]);
 
+  await descartarCacheDasPaginas();
+
   console.log('\nPronto.');
   console.log('  Login: admin@yourticket.local / yourticket-dev-123');
   console.log('  Produtor A: ana@complexojussara.com.br');
   console.log('  Produtor B: bruno@fabrique.com.br');
+}
+
+/**
+ * O seed recria tenants, eventos e lotes com identificadores novos. As páginas
+ * públicas guardam esses dados com `unstable_cache`, que o Next grava em disco
+ * e que sobrevive ao reinício do servidor: sem apagar, a vitrine continua
+ * mostrando os lotes antigos e a compra falha com "Um dos lotes escolhidos não
+ * existe mais" ou "Tenant … não existe".
+ *
+ * Só o cache de dados é apagado — o de compilação fica. Se o `pnpm dev`
+ * estiver ligado, reinicie: ele também guarda uma cópia em memória.
+ */
+async function descartarCacheDasPaginas() {
+  const raiz = process.cwd();
+  for (const pasta of ['.next/dev/cache/fetch-cache', '.next/cache/fetch-cache']) {
+    await rm(resolve(raiz, pasta), { recursive: true, force: true });
+  }
+  console.log('Cache das páginas públicas descartado.');
 }
 
 async function main() {
