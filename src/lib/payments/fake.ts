@@ -228,12 +228,13 @@ export class FakeProvider implements PaymentProvider, FakeProviderControls {
          * cada requisição pode ser um processo novo — o recebedor criado no
          * onboarding não sobrevive até o checkout.
          *
-         * Identificador com o prefixo `fake_rcpt_` é reconhecido como
-         * recebedor conhecido e registrado na hora. Vale SÓ para o provider
+         * Identificador no formato do provider falso — `fake_rcpt_…`, ou
+         * `fake_<instância>_rcpt_…` quando criado por outra instância — é
+         * reconhecido como recebedor conhecido e registrado na hora. Vale SÓ para o provider
          * falso: a PSP real não inventa recebedor, e o adaptador dela deve
          * manter a recusa.
          */
-        if (s.providerRecipientId.startsWith('fake_rcpt_')) {
+        if (/^fake_(?:[a-z0-9]+_)?rcpt_/i.test(s.providerRecipientId)) {
           this.recebedores.set(s.providerRecipientId, {
             providerRecipientId: s.providerRecipientId,
             status: 'active',

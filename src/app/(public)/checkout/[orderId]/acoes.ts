@@ -12,7 +12,7 @@ import { retencaoAte } from '@/domain/payout';
 import { montarSplits, type FeeBreakdown } from '@/lib/fees';
 import { reservarLimitePorCpf } from '@/lib/inventory';
 import { OPERADOR } from '@/lib/operador';
-import { getPaymentProvider } from '@/lib/payments/provider';
+import { getPaymentProvider, simulacaoDePagamentoPermitida } from '@/lib/payments/provider';
 import type { SplitRule } from '@/lib/payments/types';
 
 /**
@@ -227,9 +227,8 @@ export async function pagarComPix(
  * webhook, nunca por retorno de tela. Em produção, quem chama é a PSP.
  */
 export async function simularPagamento(orderId: string): Promise<{ erro?: string }> {
-  if (process.env.APP_ENV === 'production') {
-    return { erro: 'Indisponível.' };
-  }
+  if (!simulacaoDePagamentoPermitida()) return { erro: 'Indisponível.' };
+  if (!z.uuid().safeParse(orderId).success) return { erro: 'Pedido inválido.' };
 
   const db = serviceDb();
   const [pedido] = await db

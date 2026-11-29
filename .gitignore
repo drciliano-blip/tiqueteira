@@ -43,3 +43,7 @@ next-env.d.ts
 .vercel
 .env*
 ensaio/
+
+# playwright
+/test-results/
+/playwright-report/

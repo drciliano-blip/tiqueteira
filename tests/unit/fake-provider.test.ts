@@ -423,3 +423,52 @@ describe('recebedor do operador vindo do ambiente', () => {
     }
   });
 });
+
+describe('instâncias diferentes do provider falso (cada cold start da Vercel)', () => {
+  const pedidoDe = (operador: string, produtor: string, chave: string) => ({
+    idempotencyKey: chave,
+    orderId: chave,
+    method: 'pix' as const,
+    amount: 11_000,
+    customer: { name: 'C', email: 'c@t.local', document: '52998224725', documentType: 'cpf' as const },
+    splits: [
+      { providerRecipientId: operador, amount: 1_000, liableForChargeback: false, absorbsProcessingFee: false },
+      { providerRecipientId: produtor, amount: 10_000, liableForChargeback: true, absorbsProcessingFee: true },
+    ],
+  });
+
+  it('não repetem identificador de transação', async () => {
+    // Regressão: cada instância recomeçava em fake_tx_000001. A segunda
+    // instância colidia com a unique de orders.provider_transaction_id, e o
+    // comprador via "O sistema de pagamento não respondeu".
+    const { criarProvider } = await import('@/lib/payments/provider');
+    const a = criarProvider('fake', { producao: false });
+    const b = criarProvider('fake', { producao: false });
+    const ta = await a.createTransaction(pedidoDe('fake_rcpt_op', 'fake_rcpt_prod', 'k1'));
+    const tb = await b.createTransaction(pedidoDe('fake_rcpt_op', 'fake_rcpt_prod', 'k1'));
+    expect(ta.providerTransactionId).not.toBe(tb.providerTransactionId);
+  });
+
+  it('reconhecem o recebedor que outra instância cadastrou', async () => {
+    // O produtor cadastra a conta numa instância; a compra cai em outra.
+    const { criarProvider } = await import('@/lib/payments/provider');
+    const a = criarProvider('fake', { producao: false });
+    const b = criarProvider('fake', { producao: false });
+    const r = await a.createRecipient({
+      tenantId: 't',
+      legalName: 'Casa',
+      document: '69700606000136',
+      documentType: 'cnpj',
+      email: 'c@t.local',
+      phone: '11999990000',
+      address: { street: 'R', number: '1', neighborhood: 'B', city: 'SP', state: 'SP', zipCode: '01152000' },
+      bankAccount: {
+        bankCode: '341', branch: '1', account: '1', accountDigit: '1',
+        accountType: 'checking', holderName: 'Casa', holderDocument: '69700606000136',
+      },
+    });
+    await expect(
+      b.createTransaction(pedidoDe('fake_rcpt_op', r.providerRecipientId, 'k2')),
+    ).resolves.toMatchObject({ status: 'pending' });
+  });
+});

@@ -12,6 +12,7 @@
     "test:watch": "vitest",
     "test:unit": "vitest run tests/unit",
     "test:integration": "vitest run tests/integration",
+    "test:e2e": "playwright test",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:push": "drizzle-kit push",
@@ -19,7 +20,8 @@
     "db:rls": "tsx src/db/apply-rls.ts",
     "db:seed": "tsx src/db/seed.ts",
     "ensaio": "tsx src/db/ensaio.ts",
-    "bench": "tsx --conditions=react-server src/db/bench.ts"
+    "bench": "tsx --conditions=react-server src/db/bench.ts",
+    "doutor": "node scripts/verificar/doutor.mjs"
   },
   "dependencies": {
     "@node-rs/argon2": "^2.2.0",
@@ -34,6 +36,7 @@
     "zod": "^4.5.4"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.1",
     "@tailwindcss/postcss": "^4",
     "@types/node": "^20",
     "@types/qrcode": "^1.5.6",

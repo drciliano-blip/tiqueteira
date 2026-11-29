@@ -10,6 +10,7 @@ import { serviceDb } from '@/db/client';
 import { events, orderItems, orders, tenants, ticketTypes, tickets } from '@/db/schema';
 import { dataLonga, hora } from '@/lib/datas';
 import { formatarBRL } from '@/lib/money';
+import { simulacaoDePagamentoPermitida } from '@/lib/payments/provider';
 import { FormularioComprador } from './formulario';
 import { PainelPix } from './painel-pix';
 
@@ -203,7 +204,7 @@ export default async function Checkout({ params }: Props) {
                   orderId={pedido.id}
                   qrCode={pedido.pixQrCode}
                   qrCodeImagem={qrImagem}
-                  simulacaoDisponivel={process.env.APP_ENV !== 'production'}
+                  simulacaoDisponivel={simulacaoDePagamentoPermitida()}
                 />
               ) : (
                 <p className="mt-6 rounded-botao border border-alerta/40 bg-alerta/10 px-4 py-3 text-sm text-alerta">

@@ -65,6 +65,17 @@ pnpm db:studio      # drizzle studio
 pnpm db:seed        # popula dados de desenvolvimento
 ```
 
+## Verificação (antes de dizer "pronto")
+- `pnpm doutor` — check-up só de leitura do ambiente. FALHA = corrija antes.
+- Mudou tela ou fluxo: use a skill `verificar-yourticket` e o arquivo da
+  funcionalidade em `docs/mapa-de-funcionalidades/`; rode `pnpm test:e2e`.
+- Mudou dinheiro, pagamento, webhook, repasse, estoque ou tenant: passe o
+  diff ao subagente `revisor-dinheiro` antes de concluir.
+- Recurso só de teste é liberado com `APP_ENV === 'development'` explícito,
+  nunca com "não é produção" (fail-closed).
+- Um hook (`scripts/guardas/checar-invariantes.mjs`) confere cada edição
+  contra as regras 2 e 4. Aviso dele = confira; não ignore em silêncio.
+
 ## Como trabalhar
 - Um domínio por sessão. PR pequeno.
 - Antes de alterar a interface PaymentProvider, pergunte.

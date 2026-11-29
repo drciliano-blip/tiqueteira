@@ -10,6 +10,8 @@
  * segura saldo condicional só no dia do primeiro repasse, com o dinheiro do
  * produtor já dentro dela.
  */
+import { randomBytes } from 'node:crypto';
+
 import { FakeProvider } from './fake';
 import type { PaymentProvider, ProviderCapabilities } from './types';
 
@@ -71,7 +73,17 @@ export function criarProvider(
         'PAYMENT_PROVIDER=fake é proibido em produção. Configure a PSP real antes de subir.',
       );
     }
-    const p = new FakeProvider(opcoes.webhookSecret ?? 'fake-webhook-secret');
+    /**
+     * Prefixo próprio por instância. Na Vercel cada cold start cria um
+     * provider novo, e sem prefixo todos recomeçavam em `fake_tx_000001`:
+     * a partir da segunda instância a compra batia na unique de
+     * `orders.provider_transaction_id` e o comprador via "o sistema de
+     * pagamento não respondeu".
+     */
+    const p = new FakeProvider(
+      opcoes.webhookSecret ?? 'fake-webhook-secret',
+      `i${randomBytes(4).toString('hex')}`,
+    );
     // O recebedor do operador é configuração de ambiente: o provider falso
     // tem de conhecê-lo, seja qual for o formato do valor.
     const operador = process.env.PAYMENT_OPERATOR_RECIPIENT_ID?.trim();
@@ -101,4 +113,19 @@ export function getPaymentProvider(): PaymentProvider {
 /** Só para teste: descarta a instância memorizada. */
 export function resetPaymentProvider(): void {
   instancia = null;
+}
+
+/**
+ * "Simular pagamento" marca pedido como pago sem dinheiro nenhum.
+ *
+ * Fail-closed: as DUAS variáveis precisam estar escritas, com estes valores.
+ * Variável faltando não libera nada — antes bastava "não ser produção", e um
+ * deploy com `APP_ENV` esquecida, ou um ambiente de testes com a PSP real
+ * (sandbox, `APP_ENV=staging`), deixaria qualquer visitante marcar pedido
+ * como pago e receber ingresso válido sem pagar.
+ */
+export function simulacaoDePagamentoPermitida(): boolean {
+  const ambiente = process.env.APP_ENV;
+  const ambienteDeTeste = ambiente === 'development' || ambiente === 'staging';
+  return ambienteDeTeste && process.env.PAYMENT_PROVIDER === 'fake';
 }
