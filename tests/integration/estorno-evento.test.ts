@@ -399,3 +399,25 @@ describe('fila: tarefa sem tentativas sobrando', () => {
     expect(depois!.status).toBe('dead');
   });
 });
+
+describe('chamadas concorrentes à operadora (terceira revisão)', () => {
+  it('recusa que chega depois não desfaz a devolução já confirmada por outra chamada', async () => {
+    const { PaymentProviderError } = await import('@/lib/payments/types');
+    const { orderIds } = await eventoComVendas(1);
+    const { executarReembolso } = await import('@/lib/refunds');
+    const espiao = vi.spyOn(psp, 'refund').mockImplementation(async (input) => {
+      // A outra chamada (reconciliação) confirmou enquanto esta esperava…
+      await db.execute(sql`update refunds set status = 'succeeded' where idempotency_key = ${input.idempotencyKey}`);
+      // …e esta recebe "em conflito" tratado como recusa.
+      throw new PaymentProviderError('conflito', 'conflict', false);
+    });
+    const r = await executarReembolso({
+      tenantId, orderId: orderIds[0]!, quantidade: 2, motivo: 'other', manual: true,
+      problema: { problema: 'evento_nao_realizado', modalidade: 'integral', justificativa: RELATO },
+    });
+    espiao.mockRestore();
+    expect(r.ok).toBe(true);
+    const [d] = await linhas(sql`select status from refunds where order_id = ${orderIds[0]!}`);
+    expect(d!.status).toBe('succeeded');
+  });
+});

@@ -31,6 +31,7 @@ import {
   type TipoReembolso,
 } from '@/domain/refund-policy';
 import { transicionar, type OrderStatus } from '@/domain/order';
+import { podeTransicionarDevolucao } from '@/domain/refund-status';
 import { enfileirar } from '@/lib/jobs';
 import { getPaymentProvider } from '@/lib/payments/provider';
 import { PaymentProviderError } from '@/lib/payments/types';
@@ -205,6 +206,47 @@ export type ResultadoEfetivacao =
  *   fica `processing`, continua contando no saldo e é conferida de novo.
  *   Marcar como `failed` liberava o saldo e um novo pedido devolvia de novo.
  */
+/** Sem resposta neste tempo, trata como "sem resposta": fica pendente. */
+const TEMPO_PSP_MS = 15_000;
+
+/**
+ * Muda o status SÓ se a devolução ainda estiver `processing` (comparar e
+ * gravar). Duas chamadas concorrentes — a original e a reconciliação — não
+ * sobrescrevem uma à outra: quem chega depois lê o que ficou.
+ */
+async function fecharStatus(
+  id: string,
+  para: 'succeeded' | 'failed' | 'processing',
+  campos: Partial<typeof refunds.$inferInsert>,
+): Promise<'succeeded' | 'failed' | 'processing'> {
+  if (para !== 'processing' && !podeTransicionarDevolucao('processing', para)) return 'processing';
+  const db = serviceDb();
+  const [mudou] = await db
+    .update(refunds)
+    .set({ ...campos, status: para, atualizadoEm: new Date() })
+    .where(and(eq(refunds.id, id), eq(refunds.status, 'processing')))
+    .returning({ status: refunds.status });
+  if (mudou) return para;
+  const [atual] = await db.select({ status: refunds.status }).from(refunds).where(eq(refunds.id, id)).limit(1);
+  return atual?.status === 'succeeded' || atual?.status === 'failed' ? atual.status : 'processing';
+}
+
+function comPrazo<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise((ok, falha) => {
+    const t = setTimeout(() => falha(new Error(`operadora sem resposta em ${ms / 1000} s`)), ms);
+    p.then(
+      (v) => {
+        clearTimeout(t);
+        ok(v);
+      },
+      (e) => {
+        clearTimeout(t);
+        falha(e);
+      },
+    );
+  });
+}
+
 export async function efetivarReembolso(refundId: string): Promise<ResultadoEfetivacao> {
   const db = serviceDb();
   const [r] = await db
@@ -243,70 +285,62 @@ export async function efetivarReembolso(refundId: string): Promise<ResultadoEfet
 
   if (status === 'processing') {
     if (semTransacao) {
-      await db
-        .update(refunds)
-        .set({
-          status: 'succeeded',
-          concluidoEm: new Date(),
-          observacao: `${r.observacao ?? ''} Devolução fora da plataforma (venda de bilheteria).`.trim(),
-          atualizadoEm: new Date(),
-        })
-        .where(eq(refunds.id, r.id));
-      status = 'succeeded';
+      const final = await fecharStatus(r.id, 'succeeded', {
+        concluidoEm: new Date(),
+        observacao: `${r.observacao ?? ''} Devolução fora da plataforma (venda de bilheteria).`.trim(),
+      });
+      if (final === 'failed') return { ok: false, erro: 'A operadora recusou o estorno. Tente de novo.' };
+      status = final;
     } else {
       try {
-        const resultado = await getPaymentProvider().refund({
-          idempotencyKey: r.chave,
-          providerTransactionId: r.providerTransactionId!,
-          amount: r.valor,
-          reason: r.motivo,
-        });
+        const resultado = await comPrazo(
+          getPaymentProvider().refund({
+            idempotencyKey: r.chave,
+            providerTransactionId: r.providerTransactionId!,
+            amount: r.valor,
+            reason: r.motivo,
+          }),
+          TEMPO_PSP_MS,
+        );
 
-        if (resultado.status === 'failed') {
-          // Recusa explícita: aí sim o valor volta a ficar disponível.
-          await db
-            .update(refunds)
-            .set({ status: 'failed', ultimoErro: 'PSP recusou o estorno', atualizadoEm: new Date() })
-            .where(eq(refunds.id, r.id));
-          if (r.efetivadoEm) {
-            // Ingresso já cancelado e pedido já marcado: precisa de gente.
-            console.error('[reembolso] recusado pela PSP depois de efetivado', r.id);
-          }
+        const pedido = resultado.status === 'succeeded' ? 'succeeded' : resultado.status === 'failed' ? 'failed' : 'processing';
+        const final = await fecharStatus(r.id, pedido, {
+          providerRefundId: resultado.providerRefundId,
+          ...(pedido === 'succeeded' ? { concluidoEm: new Date(), ultimoErro: null } : {}),
+          ...(pedido === 'failed' ? { ultimoErro: 'PSP recusou o estorno' } : {}),
+        });
+        if (final === 'failed') {
+          // Recusa explícita: aí sim o valor volta a ficar disponível. Se o
+          // efeito já tinha sido aplicado, a tela de saúde alerta.
+          if (r.efetivadoEm) console.error('[reembolso] recusado pela PSP depois de efetivado', r.id);
           return { ok: false, erro: 'A operadora recusou o estorno. Tente de novo.' };
         }
-
-        status = resultado.status === 'succeeded' ? 'succeeded' : 'processing';
-        await db
-          .update(refunds)
-          .set({
-            providerRefundId: resultado.providerRefundId,
-            status,
-            concluidoEm: status === 'succeeded' ? new Date() : null,
-            ultimoErro: null,
-            atualizadoEm: new Date(),
-          })
-          .where(eq(refunds.id, r.id));
+        status = final;
       } catch (e) {
         const erro = e instanceof Error ? e.message : String(e);
         // A operadora respondeu e disse não (validação, estado): é recusa.
         // Só a falta de resposta fica em aberto.
+        // O adaptador da PSP real precisa marcar "em andamento" (409) como
+        // retentável: não é recusa, é a mesma devolução ainda rodando.
         if (e instanceof PaymentProviderError && !e.retryable) {
+          const final = await fecharStatus(r.id, 'failed', { ultimoErro: erro.slice(0, 2000) });
+          if (final === 'failed') {
+            if (r.efetivadoEm) console.error('[reembolso] recusado pela PSP depois de efetivado', r.id);
+            return { ok: false, erro: 'A operadora recusou o estorno. Tente de novo.' };
+          }
+          // Outra chamada já confirmou: vale o que ela gravou.
+          status = final;
+        } else {
           await db
             .update(refunds)
-            .set({ status: 'failed', ultimoErro: erro.slice(0, 2000), atualizadoEm: new Date() })
-            .where(eq(refunds.id, r.id));
-          if (r.efetivadoEm) console.error('[reembolso] recusado pela PSP depois de efetivado', r.id);
-          return { ok: false, erro: 'A operadora recusou o estorno. Tente de novo.' };
+            .set({ ultimoErro: erro.slice(0, 2000), atualizadoEm: new Date() })
+            .where(and(eq(refunds.id, r.id), eq(refunds.status, 'processing')));
+          return {
+            ok: false,
+            pendente: true,
+            erro: 'Não foi possível confirmar com a operadora. A devolução será conferida de novo automaticamente.',
+          };
         }
-        await db
-          .update(refunds)
-          .set({ ultimoErro: erro.slice(0, 2000), atualizadoEm: new Date() })
-          .where(eq(refunds.id, r.id));
-        return {
-          ok: false,
-          pendente: true,
-          erro: 'Não foi possível confirmar com a operadora. A devolução será conferida de novo automaticamente.',
-        };
       }
     }
   }

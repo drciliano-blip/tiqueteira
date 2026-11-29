@@ -81,6 +81,9 @@ export async function medirSaude(): Promise<Saude> {
           and ${refunds.status} <> 'failed'
           and ${refunds.solicitadoEm} < now() - interval '1 hour'
       )`,
+      recusadasDepois: sql<number>`count(*) filter (
+        where ${refunds.status} = 'failed' and ${refunds.efetivadoEm} is not null
+      )`,
     })
     .from(refunds);
 
@@ -154,6 +157,13 @@ export async function medirSaude(): Promise<Saude> {
       valor: n(devolucoes?.semConfirmacao),
       gravidade: n(devolucoes?.semConfirmacao) > 0 ? 'atencao' : 'ok',
       acao: 'Confira na operadora se o estorno saiu. A reconciliação tenta de novo a cada minuto.',
+    },
+    {
+      chave: 'devolucoes_recusadas_depois',
+      titulo: 'Devoluções recusadas pela operadora depois de cancelar o ingresso',
+      valor: n(devolucoes?.recusadasDepois),
+      gravidade: n(devolucoes?.recusadasDepois) > 0 ? 'critico' : 'ok',
+      acao: 'O comprador ficou sem o ingresso e sem o dinheiro. Devolva pela operadora ou reative o ingresso.',
     },
     {
       chave: 'jobs_mortos',

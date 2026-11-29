@@ -215,7 +215,9 @@ export async function processarEstornoEmMassa(payload: { estornoId: string }): P
    * mesma chave de idempotência torna a repetição segura. Sem isto, o
    * `not exists` abaixo pulava esses pedidos para sempre.
    */
-  await reconciliarReembolsos({ estornoEventoId: e.id }, LOTE);
+  // Poucos por vez: uma devolução que trava a operadora não pode tomar o
+  // lote inteiro (cada chamada tem prazo de 15 s; a função, 60 s).
+  await reconciliarReembolsos({ estornoEventoId: e.id }, 2);
 
   const falhasAnteriores = (e.falhas as { orderId: string }[]).map((f) => f.orderId);
 
