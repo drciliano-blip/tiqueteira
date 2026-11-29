@@ -21,7 +21,7 @@ const MENU = [
 
 /** Área da equipe da plataforma — ADR-025. */
 export default async function LayoutAdmin({ children }: { children: React.ReactNode }) {
-  const auth = await exigirAdmin();
+  await exigirAdmin();
 
   return (
     <div className="flex min-h-dvh flex-col">
@@ -31,7 +31,9 @@ export default async function LayoutAdmin({ children }: { children: React.ReactN
           <span className="text-sm text-faint">/</span>
           <span className="text-sm font-medium text-perigo">Administração</span>
           <div className="ml-auto flex items-center gap-4 text-sm">
-            <span className="hidden text-faint sm:inline">{auth.email}</span>
+            <Link href="/conta" className="text-muted transition hover:text-txt">
+              Minha conta
+            </Link>
             <form action={sair}>
               <button className="text-muted transition hover:text-txt">Sair</button>
             </form>

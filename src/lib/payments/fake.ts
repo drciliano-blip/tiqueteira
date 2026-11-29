@@ -321,6 +321,26 @@ export class FakeProvider implements PaymentProvider, FakeProviderControls {
 
   async refund(input: RefundInput): Promise<RefundResult> {
     await this.antes('refund');
+
+    /**
+     * Transação criada por OUTRA instância do provider falso (outro cold
+     * start na Vercel): esta não a conhece, porque o estado é em memória.
+     * Aceita o estorno sem mexer em saldo — o valor já foi conferido pela
+     * aplicação, que é quem sabe quanto resta do pedido. Sem isto, no site de
+     * testes quase todo estorno falharia. Vale só para identificador do
+     * provider falso; o adaptador da PSP real consulta a operadora.
+     */
+    if (!this.transacoes.has(input.providerTransactionId)) {
+      if (!/^fake_/.test(input.providerTransactionId) || input.amount <= 0) {
+        this.exigirTransacao(input.providerTransactionId); // lança "não existe"
+      }
+      return this.memoizar(`refund:${input.idempotencyKey}`, () => ({
+        providerRefundId: this.id('rf'),
+        status: 'succeeded' as const,
+        raw: { input, transacaoDeOutraInstancia: true },
+      }));
+    }
+
     const interna = this.exigirTransacao(input.providerTransactionId);
 
     return this.memoizar(`refund:${input.idempotencyKey}`, () => {

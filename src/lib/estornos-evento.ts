@@ -30,6 +30,7 @@ import {
 } from '@/domain/refund-policy';
 import { enfileirar } from '@/lib/jobs';
 import { executarReembolso } from '@/lib/refunds';
+import { violouRestricao } from '@/lib/erros-banco';
 
 const LOTE = 15;
 
@@ -161,7 +162,7 @@ export async function iniciarEstornoEmMassa(
       return criado!.id;
     });
   } catch (e) {
-    if (String(e).includes('estornos_evento_um_ativo_key')) {
+    if (violouRestricao(e, 'estornos_evento_um_ativo_key')) {
       return { ok: false, erro: 'Já há um estorno deste evento em andamento. Aguarde terminar.' };
     }
     throw e;
@@ -201,7 +202,8 @@ export async function processarEstornoEmMassa(payload: { estornoId: string }): P
   `)) as unknown as Linha[];
 
   if (pedidos.length === 0) {
-    const falhas = (e.falhas as unknown[]).length;
+    // Pedido ignorado (sem nada a devolver) não é falha: não muda o status.
+    const falhas = (e.falhas as { ignorado?: boolean }[]).filter((f) => !f.ignorado).length;
     await db
       .update(estornosEvento)
       .set({
@@ -228,7 +230,7 @@ export async function processarEstornoEmMassa(payload: { estornoId: string }): P
 
   let devolvidos = 0;
   let valor = 0;
-  const novasFalhas: { orderId: string; erro: string }[] = [];
+  const novasFalhas: { orderId: string; erro: string; ignorado?: boolean }[] = [];
 
   for (const p of pedidos) {
     const orderId = p.id as string;
@@ -237,8 +239,14 @@ export async function processarEstornoEmMassa(payload: { estornoId: string }): P
 
     const abatimento =
       e.modalidade === 'abatimento' ? abatimentoPercentual(restante, e.percentualBps!) : undefined;
+    /**
+     * Sem ingresso ou sem saldo: nada a devolver por aqui. Pedido pago sem
+     * ingresso é Pix que caiu depois de a reserva expirar — a devolução dele
+     * já é automática (job `pagamento-atrasado`). Fica registrado como
+     * ignorado, não como falha, e não é tentado de novo.
+     */
     if (restante <= 0 || ingressos === 0 || abatimento === 0) {
-      novasFalhas.push({ orderId, erro: 'Nada a devolver neste pedido.' });
+      novasFalhas.push({ orderId, erro: 'Nada a devolver neste pedido.', ignorado: true });
       continue;
     }
 

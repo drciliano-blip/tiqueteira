@@ -216,6 +216,12 @@ export default async function EditarEvento({ params }: Props) {
           >
             Relatórios
           </Link>
+          <Link
+            href={`/painel/eventos/${evento.id}/estorno`}
+            className="inline-block rounded-botao border border-line-forte px-5 py-3 text-sm font-medium transition hover:border-perigo hover:text-perigo"
+          >
+            Estornar compradores
+          </Link>
         </div>
       </section>
 
