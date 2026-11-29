@@ -29,6 +29,7 @@ import {
   type PedidoPorProblema,
   type TipoReembolso,
 } from '@/domain/refund-policy';
+import { enfileirar } from '@/lib/jobs';
 import { getPaymentProvider } from '@/lib/payments/provider';
 
 export type PedidoDeReembolso = {
@@ -46,6 +47,8 @@ export type PedidoDeReembolso = {
    * evento; exige justificativa. Só dono ou administrador.
    */
   problema?: PedidoPorProblema;
+  /** Estorno em massa que originou esta devolução (ADR-026). */
+  estornoEventoId?: string;
 };
 
 export type ResultadoReembolso =
@@ -99,6 +102,7 @@ export async function executarReembolso(
       status: 'processing',
       idempotencyKey,
       solicitadoPor: pedido.solicitadoPor ?? null,
+      estornoEventoId: pedido.estornoEventoId ?? null,
     })
     .onConflictDoNothing()
     .returning({ id: refunds.id });
@@ -205,6 +209,20 @@ export async function executarReembolso(
       },
     });
   });
+
+  /**
+   * Devolução por problema no evento avisa o comprador por e-mail, com o
+   * motivo e o relato do produtor (ADR-026). Sem aviso, o comprador só
+   * descobre o estorno na fatura — e reclama do que já foi resolvido.
+   */
+  if (pedido.problema) {
+    await enfileirar(db, {
+      nome: 'avisar-devolucao',
+      tenantId: pedido.tenantId,
+      payload: { refundId: registro.id },
+      dedupeKey: `avisar-devolucao:${registro.id}`,
+    });
+  }
 
   return {
     ok: true,

@@ -21,7 +21,7 @@
  *
  * Fora dessas janelas, vale a política do evento — que hoje é não devolver.
  */
-import { repartir } from '@/lib/money';
+import { aplicarBps, repartir } from '@/lib/money';
 import type { Cents } from '@/lib/payments/types';
 
 export type TipoReembolso =
@@ -327,4 +327,17 @@ export function reembolsoPorProblema(
     incluiConveniencia: true,
     explicacao: 'Falha na prestação do serviço: devolução integral, taxa incluída.',
   };
+}
+
+/**
+ * Abatimento do estorno em massa (ADR-026): uma fatia percentual do que
+ * ainda não foi devolvido de cada pedido. Percentual em bps, de 1 a 9.999 —
+ * 100% é a devolução integral, que tem caminho próprio (cancela ingressos).
+ */
+export function abatimentoPercentual(restanteCentavos: Cents, percentualBps: number): Cents {
+  if (!Number.isInteger(percentualBps) || percentualBps < 1 || percentualBps > 9_999) {
+    throw new Error(`Percentual de abatimento inválido: ${percentualBps} bps`);
+  }
+  if (restanteCentavos <= 0) return 0;
+  return Math.min(aplicarBps(restanteCentavos, percentualBps), restanteCentavos);
 }

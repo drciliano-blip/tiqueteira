@@ -10,6 +10,8 @@ import { devolverPedidosExpirados } from '@/jobs/expirar-reservas';
 import { agendarRepassesPendentes, executarRepassesVencidos } from '@/lib/payouts';
 import { avisarRepasse, type PayloadAvisoRepasse } from '@/jobs/avisar-repasse';
 import { avisarSolicitacao, type PayloadAvisoSolicitacao } from '@/jobs/avisar-solicitacao';
+import { avisarDevolucao, type PayloadAvisoDevolucao } from '@/jobs/avisar-devolucao';
+import { processarEstornoEmMassa } from '@/lib/estornos-evento';
 import { env } from '@/lib/env';
 
 /**
@@ -31,6 +33,7 @@ const NOMES: NomeJob[] = [
   'repasses',
   'avisar-repasse',
   'avisos',
+  'estorno-evento',
 ];
 
 /** Comparação em tempo constante: `===` vaza o prefixo acertado pelo tempo. */
@@ -100,7 +103,10 @@ export async function POST(
 
   // Avisos por e-mail que não são ingresso: solicitações do comprador.
   if (nome === 'avisos') {
-    const relatorio = await processarFila('avisar-solicitacao');
+    const relatorio = [
+      ...(await processarFila('avisar-solicitacao')),
+      ...(await processarFila('avisar-devolucao')),
+    ];
     return NextResponse.json({ processados: relatorio.length, relatorio });
   }
 
@@ -126,6 +132,13 @@ async function processarFila(
         );
       } else if (job.nome === 'reembolso-automatico') {
         detalhe = await reembolsarPedidosDoEvento(job.payload as PayloadCancelamento);
+      } else if (job.nome === 'estorno-evento') {
+        detalhe = await processarEstornoEmMassa(job.payload as { estornoId: string });
+      } else if (job.nome === 'avisar-devolucao') {
+        detalhe = await avisarDevolucao(
+          job.payload as PayloadAvisoDevolucao,
+          env().NEXT_PUBLIC_APP_URL,
+        );
       } else if (job.nome === 'avisar-solicitacao') {
         detalhe = await avisarSolicitacao(
           job.payload as PayloadAvisoSolicitacao,

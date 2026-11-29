@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   avaliarReembolso,
   prazoDeArrependimento,
+  abatimentoPercentual,
   JUSTIFICATIVA_MINIMA,
   reembolsoManual,
   reembolsoPorProblema,
@@ -309,5 +310,29 @@ describe('reembolso por problema no evento (ADR-022)', () => {
       justificativa: relato,
     });
     expect(d.permitido).toBe(false);
+  });
+});
+
+describe('abatimento percentual do estorno em massa (ADR-026)', () => {
+  it('aplica o percentual sobre o que ainda não foi devolvido', () => {
+    expect(abatimentoPercentual(11_000, 3_000)).toBe(3_300); // 30% de R$ 110,00
+    expect(abatimentoPercentual(11_000, 5_000)).toBe(5_500);
+  });
+
+  it('nunca passa do que resta e nunca é negativo', () => {
+    expect(abatimentoPercentual(0, 5_000)).toBe(0);
+    expect(abatimentoPercentual(1, 9_999)).toBeLessThanOrEqual(1);
+  });
+
+  it('arredonda para centavo inteiro', () => {
+    const v = abatimentoPercentual(3_333, 3_333);
+    expect(Number.isInteger(v)).toBe(true);
+    expect(v).toBe(1_111);
+  });
+
+  it('recusa percentual fora de 1 a 9.999 bps', () => {
+    expect(() => abatimentoPercentual(10_000, 0)).toThrow();
+    expect(() => abatimentoPercentual(10_000, 10_000)).toThrow();
+    expect(() => abatimentoPercentual(10_000, 12.5)).toThrow();
   });
 });

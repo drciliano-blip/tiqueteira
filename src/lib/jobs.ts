@@ -26,6 +26,8 @@ export type NomeJob =
   | 'repasses'
   | 'avisar-repasse'
   | 'avisar-solicitacao'
+  | 'avisar-devolucao'
+  | 'estorno-evento'
   | 'avisos';
 
 export type EnfileirarInput = {

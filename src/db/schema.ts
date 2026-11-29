@@ -1044,6 +1044,10 @@ export const refunds = pgTable(
     providerRefundId: text('provider_refund_id'),
     idempotencyKey: text('idempotency_key').notNull(),
     solicitadoPor: uuid('solicitado_por').references(() => users.id, { onDelete: 'set null' }),
+    /** Estorno em massa que gerou esta devolução, quando for o caso. ADR-026. */
+    estornoEventoId: uuid('estorno_evento_id').references((): AnyPgColumn => estornosEvento.id, {
+      onDelete: 'restrict',
+    }),
     solicitadoEm: timestamp('solicitado_em', { withTimezone: true }).notNull().defaultNow(),
     concluidoEm: timestamp('concluido_em', { withTimezone: true }),
     ultimoErro: text('ultimo_erro'),
@@ -1133,6 +1137,78 @@ export const solicitacoes = pgTable(
       sql`${t.status} <> 'recusada' or length(coalesce(${t.resposta}, '')) >= 15`,
     ),
   ],
+);
+
+/**
+ * Estorno em massa por problema no evento — ADR-026.
+ *
+ * A festa deu problema e o produtor devolve a todos os compradores de uma
+ * vez: integral, ou um abatimento percentual. Cada devolução gerada aponta
+ * para esta linha (`refunds.estorno_evento_id`), e é isso que torna o
+ * processamento retomável sem devolver duas vezes: pedido que já tem
+ * devolução desta execução não entra de novo.
+ */
+export const estornoEventoStatusEnum = pgEnum('estorno_evento_status', [
+  'processando',
+  'concluido',
+  'concluido_com_falhas',
+]);
+
+export const estornosEvento = pgTable(
+  'estornos_evento',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    tenantId: uuid('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'restrict' }),
+    eventId: uuid('event_id')
+      .notNull()
+      .references(() => events.id, { onDelete: 'restrict' }),
+    problema: solicitacaoTipoEnum('problema').notNull(),
+    modalidade: text('modalidade', { enum: ['integral', 'abatimento'] }).notNull(),
+    /** Só no abatimento: fatia do que resta de cada pedido, em bps. */
+    percentualBps: bps('percentual_bps'),
+    justificativa: text('justificativa').notNull(),
+    status: estornoEventoStatusEnum('status').notNull().default('processando'),
+    pedidosDevolvidos: integer('pedidos_devolvidos').notNull().default(0),
+    valorDevolvidoCentavos: cents('valor_devolvido_centavos').notNull().default(0),
+    /** Pedidos que falharam nesta execução, com o motivo. Não são tentados de novo. */
+    falhas: jsonb('falhas').notNull().default(sql`'[]'::jsonb`),
+    solicitadoPor: uuid('solicitado_por').references(() => users.id, { onDelete: 'set null' }),
+    concluidoEm: timestamp('concluido_em', { withTimezone: true }),
+    ...timestamps,
+  },
+  (t) => [
+    index('estornos_evento_event_idx').on(t.eventId, t.criadoEm),
+    // Uma execução por vez em cada evento.
+    uniqueIndex('estornos_evento_um_ativo_key')
+      .on(t.eventId)
+      .where(sql`status = 'processando'`),
+    check('estornos_evento_justificativa_ck', sql`length(${t.justificativa}) >= 15`),
+    check(
+      'estornos_evento_percentual_ck',
+      sql`(${t.modalidade} = 'integral' and ${t.percentualBps} is null) or (${t.modalidade} = 'abatimento' and ${t.percentualBps} between 1 and 9999)`,
+    ),
+  ],
+);
+
+/**
+ * Link de redefinição de senha — ADR-027. Guarda só o hash do token; vale 1 h
+ * e uma vez.
+ */
+export const passwordResetTokens = pgTable(
+  'password_reset_tokens',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    tokenHash: text('token_hash').notNull(),
+    expiraEm: timestamp('expira_em', { withTimezone: true }).notNull(),
+    usadoEm: timestamp('usado_em', { withTimezone: true }),
+    criadoEm: timestamp('criado_em', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex('password_reset_tokens_hash_key').on(t.tokenHash)],
 );
 
 // ---------------------------------------------------------------------------
@@ -1446,4 +1522,5 @@ export const TENANT_SCOPED_TABLES = [
   'guest_lists',
   'guest_list_entries',
   'solicitacoes',
+  'estornos_evento',
 ] as const;

@@ -28,6 +28,10 @@
     {
       "path": "/api/jobs/avisos",
       "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/jobs/estorno-evento",
+      "schedule": "* * * * *"
     }
   ]
 }
