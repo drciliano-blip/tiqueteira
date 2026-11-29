@@ -11,7 +11,8 @@ import { agendarRepassesPendentes, executarRepassesVencidos } from '@/lib/payout
 import { avisarRepasse, type PayloadAvisoRepasse } from '@/jobs/avisar-repasse';
 import { avisarSolicitacao, type PayloadAvisoSolicitacao } from '@/jobs/avisar-solicitacao';
 import { avisarDevolucao, type PayloadAvisoDevolucao } from '@/jobs/avisar-devolucao';
-import { processarEstornoEmMassa } from '@/lib/estornos-evento';
+import { processarEstornoEmMassa, retomarEstornosSemJob } from '@/lib/estornos-evento';
+import { reconciliarReembolsos } from '@/lib/refunds';
 import { env } from '@/lib/env';
 
 /**
@@ -108,6 +109,24 @@ export async function POST(
       ...(await processarFila('avisar-devolucao')),
     ];
     return NextResponse.json({ processados: relatorio.length, relatorio });
+  }
+
+  /**
+   * Devoluções que ficaram no meio do caminho (função que estourou o tempo,
+   * operadora que não respondeu) são retomadas aqui, a cada minuto, com a
+   * mesma chave de idempotência.
+   */
+  if (nome === 'reembolso-automatico') {
+    const reconciliacao = await reconciliarReembolsos();
+    const relatorio = await processarFila(nome);
+    return NextResponse.json({ reconciliacao, processados: relatorio.length, relatorio });
+  }
+
+  // Execução em andamento cujo job morreu (tentativas esgotadas) volta à fila.
+  if (nome === 'estorno-evento') {
+    const retomados = await retomarEstornosSemJob();
+    const relatorio = await processarFila(nome);
+    return NextResponse.json({ retomados, processados: relatorio.length, relatorio });
   }
 
   const relatorio = await processarFila(nome as NomeJob);

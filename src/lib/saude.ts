@@ -17,7 +17,7 @@ import 'server-only';
 import { desc, gte, sql } from 'drizzle-orm';
 
 import { serviceDb } from '@/db/client';
-import { jobs, orders, payouts, webhookEvents } from '@/db/schema';
+import { jobs, orders, payouts, refunds, webhookEvents } from '@/db/schema';
 
 export type Gravidade = 'ok' | 'atencao' | 'critico';
 
@@ -73,6 +73,16 @@ export async function medirSaude(): Promise<Saude> {
       )`,
     })
     .from(jobs);
+
+  const [devolucoes] = await db
+    .select({
+      semConfirmacao: sql<number>`count(*) filter (
+        where (${refunds.efetivadoEm} is null or ${refunds.status} = 'processing')
+          and ${refunds.status} <> 'failed'
+          and ${refunds.solicitadoEm} < now() - interval '1 hour'
+      )`,
+    })
+    .from(refunds);
 
   const [pedidos] = await db
     .select({
@@ -137,6 +147,13 @@ export async function medirSaude(): Promise<Saude> {
       valor: n(pedidos?.splitQuebrado),
       gravidade: n(pedidos?.splitQuebrado) > 0 ? 'critico' : 'ok',
       acao: 'Pare as vendas e investigue: dinheiro está sendo calculado errado.',
+    },
+    {
+      chave: 'devolucoes_sem_confirmacao',
+      titulo: 'Devoluções sem confirmação da operadora há mais de 1 hora',
+      valor: n(devolucoes?.semConfirmacao),
+      gravidade: n(devolucoes?.semConfirmacao) > 0 ? 'atencao' : 'ok',
+      acao: 'Confira na operadora se o estorno saiu. A reconciliação tenta de novo a cada minuto.',
     },
     {
       chave: 'jobs_mortos',

@@ -1051,10 +1051,26 @@ export const refunds = pgTable(
     solicitadoEm: timestamp('solicitado_em', { withTimezone: true }).notNull().defaultNow(),
     concluidoEm: timestamp('concluido_em', { withTimezone: true }),
     ultimoErro: text('ultimo_erro'),
+    /**
+     * Quantos ingressos válidos esta devolução cancela ao ser efetivada (0 no
+     * abatimento). Gravado com a intenção para a efetivação poder ser retomada
+     * se o processo morrer entre a PSP e o banco.
+     */
+    ingressosACancelar: integer('ingressos_a_cancelar').notNull().default(0),
+    /** Avisa o comprador por e-mail quando confirmar (problema no evento). */
+    avisarComprador: boolean('avisar_comprador').notNull().default(false),
+    /**
+     * Quando ingressos e pedido foram atualizados. Nulo = a devolução foi
+     * registrada mas o efeito ainda não aconteceu — a reconciliação retoma.
+     */
+    efetivadoEm: timestamp('efetivado_em', { withTimezone: true }),
     ...timestamps,
   },
   (t) => [
     uniqueIndex('refunds_idempotency_key').on(t.idempotencyKey),
+    index('refunds_pendentes_idx')
+      .on(t.solicitadoEm)
+      .where(sql`efetivado_em is null or status = 'processing'`),
     index('refunds_order_idx').on(t.orderId),
     index('refunds_ticket_idx').on(t.ticketId),
     index('refunds_status_idx').on(t.status),

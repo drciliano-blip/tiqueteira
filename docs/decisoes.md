@@ -1355,6 +1355,27 @@ fatura.
 
 ---
 
+### Adendo — devolução que pode ser retomada (revisão de dinheiro)
+
+A função tem 60 s; um lote pode morrer entre gravar a devolução e terminar o
+efeito. Por isso a devolução virou duas fases:
+
+1. **Decisão** (`executarReembolso`, transação com o pedido travado): calcula o
+   valor sob a trava, grava `refunds` como `processing` com chave estável,
+   quantos ingressos cancelar e se avisa o comprador, e a trilha de auditoria.
+2. **Efetivação** (`efetivarReembolso`, repetível): chama a PSP com a MESMA
+   chave e aplica o efeito uma única vez, guardado por `efetivado_em`. O status
+   do pedido é recalculado sob trava pela soma das devoluções e passa pela
+   máquina de estado de `src/domain/order.ts`.
+
+Sem resposta da PSP não é recusa: a devolução fica `processing`, continua
+contando no saldo e é conferida de novo. Só recusa explícita vira `failed`.
+`reconciliarReembolsos` retoma o que ficou no meio a cada minuto (cron
+`reembolso-automatico`) e no começo de cada lote do estorno. A execução só
+conclui depois de tudo efetivado, ou após 1 hora (o que sobrar conta como
+falha). Job travado sem tentativas vira `dead`; execução sem job é
+reenfileirada. A tela de saúde alerta devolução sem confirmação há 1 hora.
+
 ## ADR-027 — Minha conta, troca e redefinição de senha
 
 **Data:** 2026-11-29

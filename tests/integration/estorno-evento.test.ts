@@ -5,7 +5,7 @@
  * pode falhar: valor certo por pedido, nunca devolver duas vezes (mesmo
  * reprocessando), uma execução por vez, e o comprador avisado.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { sql } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
@@ -315,5 +315,87 @@ describe('fila: tarefa abandonada no meio', () => {
     `);
     const pegas = await reservarJobs('estorno-evento', 50);
     expect(pegas.map((p) => p.id)).toContain(j!.id);
+  });
+});
+
+describe('processo que morre no meio da devolução (segunda revisão)', () => {
+  it('sem resposta da operadora: fica pendente, conta no saldo e o lote seguinte termina', async () => {
+    const { eventId, orderIds } = await eventoComVendas(1);
+    const r = (await iniciarEstornoEmMassa({
+      tenantId, eventId, problema: 'evento_nao_realizado', modalidade: 'integral',
+      justificativa: RELATO, solicitadoPor: null,
+    })) as { id: string };
+
+    // Primeira chamada à PSP: tempo esgotado, sem resposta.
+    const espiao = vi.spyOn(psp, 'refund').mockRejectedValueOnce(new Error('timeout'));
+    await processarEstornoEmMassa({ estornoId: r.id });
+    const [meio] = await linhas(sql`select status, efetivado_em from refunds where order_id = ${orderIds[0]!}`);
+    expect(meio).toMatchObject({ status: 'processing', efetivado_em: null });
+
+    await processarAteAcabar(r.id);
+    espiao.mockRestore();
+
+    const devolucoes = await linhas(sql`select status, valor_centavos from refunds where order_id = ${orderIds[0]!}`);
+    expect(devolucoes).toEqual([{ status: 'succeeded', valor_centavos: 22_000 }]);
+    const [pedido] = await linhas(sql`select status from orders where id = ${orderIds[0]!}`);
+    expect(pedido!.status).toBe('refunded');
+    const [validos] = await linhas(sql`select count(*)::int as n from tickets where order_id = ${orderIds[0]!} and status = 'valido'`);
+    expect(validos!.n).toBe(0);
+    const [e] = await linhas(sql`select status, pedidos_devolvidos from estornos_evento where id = ${r.id}`);
+    expect(e).toMatchObject({ status: 'concluido', pedidos_devolvidos: 1 });
+  });
+
+  it('PSP devolveu mas a resposta se perdeu: a retomada não devolve de novo e cancela o ingresso', async () => {
+    const { eventId, orderIds } = await eventoComVendas(1);
+    const r = (await iniciarEstornoEmMassa({
+      tenantId, eventId, problema: 'servico_diferente_do_ofertado', modalidade: 'abatimento',
+      percentualBps: 2_000, justificativa: RELATO, solicitadoPor: null,
+    })) as { id: string };
+
+    const original = psp.refund.bind(psp);
+    const chamadas: string[] = [];
+    const espiao = vi.spyOn(psp, 'refund').mockImplementation(async (input) => {
+      chamadas.push(input.idempotencyKey);
+      const res = await original(input);
+      if (chamadas.length === 1) throw new Error('conexão caiu depois de a PSP executar');
+      return res;
+    });
+    await processarAteAcabar(r.id);
+    espiao.mockRestore();
+
+    // Mesma chave nas duas chamadas: a PSP executou uma vez só.
+    expect(new Set(chamadas).size).toBe(1);
+    const devolucoes = await linhas(sql`select status, valor_centavos from refunds where order_id = ${orderIds[0]!}`);
+    expect(devolucoes).toEqual([{ status: 'succeeded', valor_centavos: 4_400 }]);
+    const [pedido] = await linhas(sql`select status from orders where id = ${orderIds[0]!}`);
+    expect(pedido!.status).toBe('partially_refunded');
+  });
+
+  it('duas devoluções do mesmo pedido terminando juntas deixam o pedido como devolvido por inteiro', async () => {
+    const { executarReembolso } = await import('@/lib/refunds');
+    const { orderIds } = await eventoComVendas(1);
+    const base = { tenantId, orderId: orderIds[0]!, motivo: 'other' as const, manual: true };
+    await Promise.all([
+      executarReembolso({ ...base, quantidade: 2, problema: { problema: 'servico_diferente_do_ofertado', modalidade: 'abatimento', abatimentoCentavos: 2_000, justificativa: RELATO } }),
+      executarReembolso({ ...base, quantidade: 2, problema: { problema: 'evento_nao_realizado', modalidade: 'integral', justificativa: RELATO } }),
+    ]);
+    const [soma] = await linhas(sql`select coalesce(sum(valor_centavos),0)::int as t from refunds where order_id = ${orderIds[0]!} and status = 'succeeded'`);
+    const [pedido] = await linhas(sql`select status from orders where id = ${orderIds[0]!}`);
+    expect(soma!.t).toBe(22_000);
+    expect(pedido!.status).toBe('refunded');
+  });
+});
+
+describe('fila: tarefa sem tentativas sobrando', () => {
+  it('travada em execução com as tentativas esgotadas vira morta, não fica invisível', async () => {
+    const { reservarJobs } = await import('@/lib/jobs');
+    const [j] = await linhas(sql`
+      insert into jobs (nome, payload, status, tentativas, max_tentativas, proxima_tentativa_em, dedupe_key)
+      values ('estorno-evento', '{}'::jsonb, 'running', 5, 5, now() - interval '10 minutes', ${`esgotada-${sufixo}`})
+      returning id
+    `);
+    await reservarJobs('estorno-evento', 50);
+    const [depois] = await linhas(sql`select status from jobs where id = ${j!.id as string}`);
+    expect(depois!.status).toBe('dead');
   });
 });

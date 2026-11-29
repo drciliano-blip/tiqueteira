@@ -46,10 +46,8 @@ export async function avisarDevolucao(
 
   if (!r) return `devolução ${payload.refundId} não existe`;
   if (!r.email) return 'pedido sem e-mail (venda de balcão)';
-  // Ainda na operadora: falha de propósito para o job tentar de novo depois.
-  if (r.status === 'processing' || r.status === 'requested') {
-    throw new Error(`devolução ainda ${r.status}`);
-  }
+  // O aviso só é enfileirado quando a operadora confirma (efetivarReembolso);
+  // se chegou aqui sem confirmação, não há o que dizer ainda.
   if (r.status !== 'succeeded') return `devolução ${r.status}: sem aviso`;
 
   const [solicitacao] = await db

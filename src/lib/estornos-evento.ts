@@ -30,7 +30,7 @@ import {
   type ProblemaNoEvento,
 } from '@/domain/refund-policy';
 import { enfileirar } from '@/lib/jobs';
-import { executarReembolso } from '@/lib/refunds';
+import { executarReembolso, reconciliarReembolsos } from '@/lib/refunds';
 import { violouRestricao } from '@/lib/erros-banco';
 
 /**
@@ -209,6 +209,14 @@ export async function processarEstornoEmMassa(payload: { estornoId: string }): P
   if (!e) return `estorno ${payload.estornoId} não existe`;
   if (e.status !== 'processando') return 'estorno já concluído';
 
+  /**
+   * Primeiro, o que um lote anterior deixou no meio: devolução registrada
+   * cuja PSP ou efeito não chegou ao fim (função que estourou o tempo). A
+   * mesma chave de idempotência torna a repetição segura. Sem isto, o
+   * `not exists` abaixo pulava esses pedidos para sempre.
+   */
+  await reconciliarReembolsos({ estornoEventoId: e.id }, LOTE);
+
   const falhasAnteriores = (e.falhas as { orderId: string }[]).map((f) => f.orderId);
 
   const pedidos = (await db.execute(sql`
@@ -224,8 +232,36 @@ export async function processarEstornoEmMassa(payload: { estornoId: string }): P
   `)) as unknown as Linha[];
 
   if (pedidos.length === 0) {
+    // Devoluções ainda sem efeito seguram a conclusão — por até uma hora.
+    const pendentes = (await db.execute(sql`
+      select order_id, solicitado_em < now() - interval '1 hour' as vencida
+        from refunds
+       where estorno_evento_id = ${e.id} and tenant_id = ${e.tenantId}
+         and efetivado_em is null and status <> 'failed'
+    `)) as unknown as { order_id: string; vencida: boolean }[];
+    if (pendentes.some((p) => !p.vencida)) {
+      await enfileirar(db, {
+        nome: 'estorno-evento',
+        tenantId: e.tenantId,
+        payload: { estornoId: e.id },
+        dedupeKey: `estorno-evento:${e.id}:${Date.now()}`,
+        atrasoSegundos: 60,
+      });
+      return `estorno ${e.id}: aguardando ${pendentes.length} confirmações da operadora`;
+    }
+    const recusadas = (await db.execute(sql`
+      select distinct order_id from refunds
+       where estorno_evento_id = ${e.id} and tenant_id = ${e.tenantId} and status = 'failed'
+    `)) as unknown as { order_id: string }[];
+
     // Pedido ignorado (sem nada a devolver) não é falha: não muda o status.
-    const falhas = (e.falhas as { ignorado?: boolean }[]).filter((f) => !f.ignorado).length;
+    // Recusa da operadora e devolução sem confirmação há uma hora são.
+    const comFalha = new Set([
+      ...(e.falhas as { orderId: string; ignorado?: boolean }[]).filter((f) => !f.ignorado).map((f) => f.orderId),
+      ...recusadas.map((x) => x.order_id),
+      ...pendentes.map((x) => x.order_id),
+    ]);
+    const falhas = comFalha.size;
     const final = estadoAoConcluir(falhas);
     if (!podeTransicionarEstorno(e.status, final)) return `estorno ${e.id}: transição inválida`;
 
@@ -238,7 +274,7 @@ export async function processarEstornoEmMassa(payload: { estornoId: string }): P
          and status in ('succeeded', 'processing')
     `)) as unknown as { pedidos: number; valor: number }[];
 
-    await db
+    const [concluido] = await db
       .update(estornosEvento)
       .set({
         status: final,
@@ -247,7 +283,10 @@ export async function processarEstornoEmMassa(payload: { estornoId: string }): P
         concluidoEm: new Date(),
         atualizadoEm: new Date(),
       })
-      .where(and(eq(estornosEvento.id, e.id), eq(estornosEvento.status, 'processando')));
+      .where(and(eq(estornosEvento.id, e.id), eq(estornosEvento.status, 'processando')))
+      .returning({ id: estornosEvento.id });
+    // Outro processamento concluiu primeiro: a trilha já foi gravada por ele.
+    if (!concluido) return 'estorno já concluído';
     await db.insert(auditLog).values({
       tenantId: e.tenantId,
       userId: e.solicitadoPor,
@@ -306,8 +345,9 @@ export async function processarEstornoEmMassa(payload: { estornoId: string }): P
     if (r.ok) {
       devolvidos += 1;
       valor += r.valorCentavos;
-    } else if (r.jaSolicitado) {
-      // Outro processamento desta execução chegou antes: já está devolvido.
+    } else if (r.jaSolicitado || r.pendente) {
+      // Outro processamento chegou antes, ou a operadora não respondeu: a
+      // devolução está registrada e a retomada do próximo lote termina.
       continue;
     } else if (r.erro === 'Nada a devolver neste pedido.') {
       novasFalhas.push({ orderId, erro: r.erro, ignorado: true });
@@ -336,6 +376,37 @@ export async function processarEstornoEmMassa(payload: { estornoId: string }): P
   });
 
   return `estorno ${e.id}: ${devolvidos} devolvidos neste lote, ${novasFalhas.length} falhas`;
+}
+
+/**
+ * Execução `processando` sem nenhum job vivo — o job morreu de tanto falhar.
+ * Sem retomada, a execução ficava aberta para sempre e o índice de "uma por
+ * evento" bloqueava qualquer estorno novo do evento.
+ */
+export async function retomarEstornosSemJob(): Promise<number> {
+  const db = serviceDb();
+  const orfaos = (await db.execute(sql`
+    select e.id, e.tenant_id from estornos_evento e
+     where e.status = 'processando'
+       and e.atualizado_em < now() - interval '10 minutes'
+       and not exists (
+         select 1 from jobs j
+          where j.nome = 'estorno-evento'
+            and j.payload->>'estornoId' = e.id::text
+            and j.status in ('pending', 'running', 'failed')
+       )
+     limit 5
+  `)) as unknown as { id: string; tenant_id: string }[];
+  for (const o of orfaos) {
+    console.error('[estorno-evento] execução sem job, retomando', o.id);
+    await enfileirar(db, {
+      nome: 'estorno-evento',
+      tenantId: o.tenant_id,
+      payload: { estornoId: o.id },
+      dedupeKey: `estorno-evento:${o.id}:${Date.now()}`,
+    });
+  }
+  return orfaos.length;
 }
 
 export async function estornosDoEvento(tenantId: string, eventId: string) {

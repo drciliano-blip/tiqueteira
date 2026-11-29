@@ -10,14 +10,14 @@
  * - **Idempotência.** Reembolso duplicado devolve dinheiro duas vezes e não
  *   tem como desfazer. A chave é gravada antes da chamada à PSP.
  * - **Ordem.** Grava a intenção, chama a PSP, depois confirma. Se o processo
- *   morrer no meio, sobra um registro `processing` que alguém revisa — melhor
- *   que dinheiro devolvido sem rastro.
+ *   morrer no meio, sobra um registro `processing` sem `efetivado_em`, que a
+ *   reconciliação (`reconciliarReembolsos`) retoma com a mesma chave.
  * - **Auditoria.** Quem autorizou, quando e por quê. Sem isso, reembolso vira
  *   porta de fraude interna.
  */
 import 'server-only';
 
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 
 import { serviceDb, type Database } from '@/db/client';
 import { auditLog, events, orders, refunds, tickets } from '@/db/schema';
@@ -30,8 +30,10 @@ import {
   type PedidoPorProblema,
   type TipoReembolso,
 } from '@/domain/refund-policy';
+import { transicionar, type OrderStatus } from '@/domain/order';
 import { enfileirar } from '@/lib/jobs';
 import { getPaymentProvider } from '@/lib/payments/provider';
+import { PaymentProviderError } from '@/lib/payments/types';
 
 export type PedidoDeReembolso = {
   tenantId: string;
@@ -60,7 +62,7 @@ export type PedidoDeReembolso = {
 
 export type ResultadoReembolso =
   | { ok: true; refundId: string; valorCentavos: number; tipo: TipoReembolso }
-  | { ok: false; erro: string; jaSolicitado?: boolean };
+  | { ok: false; erro: string; jaSolicitado?: boolean; pendente?: boolean };
 
 export async function executarReembolso(
   pedido: PedidoDeReembolso,
@@ -120,6 +122,14 @@ export async function executarReembolso(
         idempotencyKey,
         solicitadoPor: pedido.solicitadoPor ?? null,
         estornoEventoId: pedido.estornoEventoId ?? null,
+        /**
+         * Abatimento mantém o ingresso: o serviço foi prestado, só que pior do
+         * que o anunciado. Em todos os outros casos, o ingresso devolvido deixa
+         * de valer na porta.
+         */
+        ingressosACancelar:
+          pedido.problema?.modalidade === 'abatimento' ? 0 : Math.min(pedido.quantidade, validos.length),
+        avisarComprador: Boolean(pedido.problema),
       })
       .onConflictDoNothing()
       .returning({ id: refunds.id });
@@ -129,7 +139,36 @@ export async function executarReembolso(
       return { ok: false as const, erro: 'Este reembolso já foi solicitado.', jaSolicitado: true };
     }
 
-    return { ok: true as const, dados, validos, jaReembolsado, decisao, idempotencyKey, registro, problema };
+    /**
+     * Trilha obrigatória, gravada junto com a decisão: quem autorizou, quanto
+     * e por quê. Reembolso sem registro de quem autorizou é a porta de entrada
+     * da fraude interna — e é o primeiro item que uma auditoria pede.
+     */
+    await tx.insert(auditLog).values({
+      tenantId: pedido.tenantId,
+      userId: pedido.solicitadoPor ?? null,
+      acao: 'reembolso',
+      entidade: 'orders',
+      entidadeId: pedido.orderId,
+      depois: {
+        refundId: registro.id,
+        valorCentavos: decisao.valorCentavos,
+        tipo: decisao.tipo,
+        motivo: pedido.motivo,
+        manual: Boolean(pedido.manual),
+        ingressos: pedido.problema?.modalidade === 'abatimento' ? 0 : Math.min(pedido.quantidade, validos.length),
+        ...(problema
+          ? {
+              problema: problema.problema,
+              modalidade: problema.modalidade,
+              justificativa: problema.justificativa,
+              ...(pedido.estornoEventoId ? { estornoEventoId: pedido.estornoEventoId } : {}),
+            }
+          : {}),
+      },
+    });
+
+    return { ok: true as const, decisao, registro };
   });
 
   if (!preparado.ok) {
@@ -139,140 +178,287 @@ export async function executarReembolso(
       ...('jaSolicitado' in preparado && preparado.jaSolicitado ? { jaSolicitado: true } : {}),
     };
   }
-  const { dados, validos, jaReembolsado, decisao, idempotencyKey, registro } = preparado;
+  const { decisao, registro } = preparado;
 
-  /**
-   * Abatimento mantém o ingresso: o serviço foi prestado, só que pior do que
-   * o anunciado. Em todos os outros casos, o ingresso devolvido deixa de
-   * valer na porta.
-   */
-  const cancelaIngressos = pedido.problema?.modalidade !== 'abatimento';
+  const efeito = await efetivarReembolso(registro.id);
+  if (!efeito.ok) {
+    return { ok: false, erro: efeito.erro, ...(efeito.pendente ? { pendente: true } : {}) };
+  }
+  return { ok: true, refundId: registro.id, valorCentavos: decisao.valorCentavos, tipo: decisao.tipo };
+}
+
+export type ResultadoEfetivacao =
+  | { ok: true; status: 'succeeded' | 'processing' }
+  | { ok: false; erro: string; pendente?: boolean };
+
+/**
+ * Segunda fase da devolução: fala com a PSP e aplica o efeito (ingressos,
+ * pedido, auditoria, aviso). Pode ser chamada quantas vezes for preciso para
+ * a mesma devolução — é o que a reconciliação faz quando o processo morre no
+ * meio (tempo da função esgotado, queda de rede):
+ *
+ * - a PSP recebe sempre a MESMA chave de idempotência, gravada na primeira
+ *   fase; repetir a chamada não devolve duas vezes;
+ * - o efeito no banco é guardado por `efetivado_em`: só a primeira chamada
+ *   que chega lá cancela ingresso e muda o pedido;
+ * - sem resposta da PSP (exceção, tempo esgotado) NÃO é recusa: a devolução
+ *   fica `processing`, continua contando no saldo e é conferida de novo.
+ *   Marcar como `failed` liberava o saldo e um novo pedido devolvia de novo.
+ */
+export async function efetivarReembolso(refundId: string): Promise<ResultadoEfetivacao> {
+  const db = serviceDb();
+  const [r] = await db
+    .select({
+      id: refunds.id,
+      tenantId: refunds.tenantId,
+      orderId: refunds.orderId,
+      status: refunds.status,
+      valor: refunds.valorCentavos,
+      motivo: refunds.motivo,
+      tipo: refunds.tipo,
+      chave: refunds.idempotencyKey,
+      solicitadoPor: refunds.solicitadoPor,
+      observacao: refunds.observacao,
+      ingressosACancelar: refunds.ingressosACancelar,
+      avisarComprador: refunds.avisarComprador,
+      efetivadoEm: refunds.efetivadoEm,
+      providerTransactionId: orders.providerTransactionId,
+      canal: orders.canal,
+    })
+    .from(refunds)
+    .innerJoin(orders, and(eq(orders.id, refunds.orderId), eq(orders.tenantId, refunds.tenantId)))
+    .where(eq(refunds.id, refundId))
+    .limit(1);
+  if (!r) return { ok: false, erro: 'Devolução não encontrada.' };
+  if (r.status === 'failed') return { ok: false, erro: 'A operadora recusou o estorno. Tente de novo.' };
+
+  let status: 'succeeded' | 'processing' = r.status === 'succeeded' ? 'succeeded' : 'processing';
 
   /**
    * Venda de bilheteria não passou pela PSP: o dinheiro está com a casa, em
    * espécie ou na maquininha dela. Registrar aqui e devolver na mão é o único
    * caminho honesto — pedir estorno à PSP de algo que ela não recebeu falha.
    */
-  const semTransacao = !dados.providerTransactionId || dados.canal !== 'online';
+  const semTransacao = !r.providerTransactionId || r.canal !== 'online';
 
-  if (!semTransacao) {
-    try {
-      const resultado = await getPaymentProvider().refund({
-        idempotencyKey,
-        providerTransactionId: dados.providerTransactionId!,
-        amount: decisao.valorCentavos,
-        reason: pedido.motivo,
-      });
-
+  if (status === 'processing') {
+    if (semTransacao) {
       await db
         .update(refunds)
         .set({
-          providerRefundId: resultado.providerRefundId,
-          status: resultado.status === 'succeeded' ? 'succeeded' : 'processing',
-          concluidoEm: resultado.status === 'succeeded' ? new Date() : null,
-        })
-        .where(eq(refunds.id, registro.id));
-
-      if (resultado.status === 'failed') {
-        await db
-          .update(refunds)
-          .set({ status: 'failed', ultimoErro: 'PSP recusou o estorno' })
-          .where(eq(refunds.id, registro.id));
-        return { ok: false, erro: 'A operadora recusou o estorno. Tente de novo.' };
-      }
-    } catch (e) {
-      const erro = e instanceof Error ? e.message : String(e);
-      await db
-        .update(refunds)
-        .set({ status: 'failed', ultimoErro: erro.slice(0, 2000) })
-        .where(eq(refunds.id, registro.id));
-      return { ok: false, erro: 'Não foi possível falar com a operadora. Tente de novo.' };
-    }
-  } else {
-    await db
-      .update(refunds)
-      .set({
-        status: 'succeeded',
-        concluidoEm: new Date(),
-        observacao: `${pedido.problema?.justificativa ?? decisao.explicacao} Devolução fora da plataforma (venda de bilheteria).`,
-      })
-      .where(eq(refunds.id, registro.id));
-  }
-
-  // Cancela os ingressos devolvidos e atualiza o pedido, numa transação.
-  await db.transaction(async (tx) => {
-    const paraCancelar = cancelaIngressos
-      ? validos.slice(0, pedido.quantidade).map((t) => t.id)
-      : [];
-
-    if (paraCancelar.length > 0) {
-      await tx
-        .update(tickets)
-        .set({
-          status: 'cancelado',
-          canceladoEm: new Date(),
-          canceladoMotivo: 'reembolso',
+          status: 'succeeded',
+          concluidoEm: new Date(),
+          observacao: `${r.observacao ?? ''} Devolução fora da plataforma (venda de bilheteria).`.trim(),
           atualizadoEm: new Date(),
         })
-        .where(inArray(tickets.id, paraCancelar));
+        .where(eq(refunds.id, r.id));
+      status = 'succeeded';
+    } else {
+      try {
+        const resultado = await getPaymentProvider().refund({
+          idempotencyKey: r.chave,
+          providerTransactionId: r.providerTransactionId!,
+          amount: r.valor,
+          reason: r.motivo,
+        });
+
+        if (resultado.status === 'failed') {
+          // Recusa explícita: aí sim o valor volta a ficar disponível.
+          await db
+            .update(refunds)
+            .set({ status: 'failed', ultimoErro: 'PSP recusou o estorno', atualizadoEm: new Date() })
+            .where(eq(refunds.id, r.id));
+          if (r.efetivadoEm) {
+            // Ingresso já cancelado e pedido já marcado: precisa de gente.
+            console.error('[reembolso] recusado pela PSP depois de efetivado', r.id);
+          }
+          return { ok: false, erro: 'A operadora recusou o estorno. Tente de novo.' };
+        }
+
+        status = resultado.status === 'succeeded' ? 'succeeded' : 'processing';
+        await db
+          .update(refunds)
+          .set({
+            providerRefundId: resultado.providerRefundId,
+            status,
+            concluidoEm: status === 'succeeded' ? new Date() : null,
+            ultimoErro: null,
+            atualizadoEm: new Date(),
+          })
+          .where(eq(refunds.id, r.id));
+      } catch (e) {
+        const erro = e instanceof Error ? e.message : String(e);
+        // A operadora respondeu e disse não (validação, estado): é recusa.
+        // Só a falta de resposta fica em aberto.
+        if (e instanceof PaymentProviderError && !e.retryable) {
+          await db
+            .update(refunds)
+            .set({ status: 'failed', ultimoErro: erro.slice(0, 2000), atualizadoEm: new Date() })
+            .where(eq(refunds.id, r.id));
+          if (r.efetivadoEm) console.error('[reembolso] recusado pela PSP depois de efetivado', r.id);
+          return { ok: false, erro: 'A operadora recusou o estorno. Tente de novo.' };
+        }
+        await db
+          .update(refunds)
+          .set({ ultimoErro: erro.slice(0, 2000), atualizadoEm: new Date() })
+          .where(eq(refunds.id, r.id));
+        return {
+          ok: false,
+          pendente: true,
+          erro: 'Não foi possível confirmar com a operadora. A devolução será conferida de novo automaticamente.',
+        };
+      }
     }
+  }
 
-    const totalDevolvido = jaReembolsado + decisao.valorCentavos;
-    const novoStatus = totalDevolvido >= dados.totalCentavos ? 'refunded' : 'partially_refunded';
-
-    await tx
-      .update(orders)
-      .set({ status: novoStatus, atualizadoEm: new Date() })
-      .where(eq(orders.id, pedido.orderId));
-
-    /**
-     * Trilha obrigatória. Reembolso sem registro de quem autorizou é a porta
-     * de entrada da fraude interna — e é o primeiro item que uma auditoria
-     * pede.
-     */
-    await tx.insert(auditLog).values({
-      tenantId: pedido.tenantId,
-      userId: pedido.solicitadoPor ?? null,
-      acao: 'reembolso',
-      entidade: 'orders',
-      entidadeId: pedido.orderId,
-      depois: {
-        valorCentavos: decisao.valorCentavos,
-        tipo: decisao.tipo,
-        motivo: pedido.motivo,
-        manual: Boolean(pedido.manual),
-        ingressos: paraCancelar.length,
-        ...(pedido.problema
-          ? {
-              problema: pedido.problema.problema,
-              modalidade: pedido.problema.modalidade,
-              justificativa: pedido.problema.justificativa,
-            }
-          : {}),
-      },
-    });
-  });
+  if (!r.efetivadoEm) await aplicarEfeito(r);
 
   /**
    * Devolução por problema no evento avisa o comprador por e-mail, com o
-   * motivo e o relato do produtor (ADR-026). Sem aviso, o comprador só
-   * descobre o estorno na fatura — e reclama do que já foi resolvido.
+   * motivo e o relato do produtor (ADR-026) — quando a operadora confirmar.
+   * A chave de deduplicação deixa a reconciliação chamar isto de novo.
    */
-  if (pedido.problema) {
+  if (status === 'succeeded' && r.avisarComprador) {
     await enfileirar(db, {
       nome: 'avisar-devolucao',
-      tenantId: pedido.tenantId,
-      payload: { refundId: registro.id },
-      dedupeKey: `avisar-devolucao:${registro.id}`,
+      tenantId: r.tenantId,
+      payload: { refundId: r.id },
+      dedupeKey: `avisar-devolucao:${r.id}`,
     });
   }
 
-  return {
-    ok: true,
-    refundId: registro.id,
-    valorCentavos: decisao.valorCentavos,
-    tipo: decisao.tipo,
-  };
+  return { ok: true, status };
+}
+
+/**
+ * Cancela os ingressos e atualiza o pedido, numa transação, com o pedido
+ * travado. O status é recalculado AQUI, pelas devoluções gravadas — não por
+ * um retrato tirado antes: duas devoluções do mesmo pedido terminando juntas
+ * deixavam o pedido "parcial" depois de devolvido por inteiro.
+ */
+async function aplicarEfeito(r: {
+  id: string;
+  tenantId: string;
+  orderId: string;
+  valor: number;
+  tipo: string;
+  motivo: string;
+  solicitadoPor: string | null;
+  observacao: string | null;
+  ingressosACancelar: number;
+}): Promise<void> {
+  await serviceDb().transaction(async (tx) => {
+    // Trava o pedido ANTES de tocar na devolução — a mesma ordem da primeira
+    // fase. Ordem trocada entre as duas dava impasse (deadlock) no banco.
+    const [pedido] = await tx
+      .select({ status: orders.status, total: orders.totalCentavos })
+      .from(orders)
+      .where(and(eq(orders.id, r.orderId), eq(orders.tenantId, r.tenantId)))
+      .for('update')
+      .limit(1);
+    if (!pedido) return;
+
+    // Guarda: só uma chamada efetiva. As outras param aqui.
+    const [marcado] = await tx
+      .update(refunds)
+      .set({ efetivadoEm: new Date() })
+      .where(and(eq(refunds.id, r.id), isNull(refunds.efetivadoEm)))
+      .returning({ id: refunds.id });
+    if (!marcado) return;
+
+    let cancelados: string[] = [];
+    if (r.ingressosACancelar > 0) {
+      const validos = await tx
+        .select({ id: tickets.id })
+        .from(tickets)
+        .where(
+          and(
+            eq(tickets.orderId, r.orderId),
+            eq(tickets.tenantId, r.tenantId),
+            eq(tickets.status, 'valido'),
+          ),
+        )
+        .limit(r.ingressosACancelar);
+      cancelados = validos.map((t) => t.id);
+      if (cancelados.length > 0) {
+        await tx
+          .update(tickets)
+          .set({
+            status: 'cancelado',
+            canceladoEm: new Date(),
+            canceladoMotivo: 'reembolso',
+            atualizadoEm: new Date(),
+          })
+          .where(inArray(tickets.id, cancelados));
+      }
+    }
+
+    const [soma] = await tx
+      .select({ total: sql<number>`coalesce(sum(${refunds.valorCentavos}), 0)` })
+      .from(refunds)
+      .where(
+        and(
+          eq(refunds.orderId, r.orderId),
+          eq(refunds.tenantId, r.tenantId),
+          inArray(refunds.status, ['succeeded', 'processing']),
+        ),
+      );
+    const devolvido = Number(soma?.total ?? 0);
+    const alvo: OrderStatus = devolvido >= pedido.total ? 'refunded' : 'partially_refunded';
+    const transicao = transicionar(pedido.status as OrderStatus, alvo);
+    if (transicao.ok) {
+      await tx
+        .update(orders)
+        .set({ status: alvo, atualizadoEm: new Date() })
+        .where(eq(orders.id, r.orderId));
+    } else if (transicao.motivo !== 'ja_esta_assim') {
+      console.error('[reembolso] transição de pedido recusada', { ...transicao, refundId: r.id });
+    }
+
+    // O efeito também fica na trilha: quando ingresso e pedido mudaram.
+    await tx.insert(auditLog).values({
+      tenantId: r.tenantId,
+      userId: r.solicitadoPor ?? null,
+      acao: 'reembolso_efetivado',
+      entidade: 'orders',
+      entidadeId: r.orderId,
+      depois: {
+        refundId: r.id,
+        valorCentavos: r.valor,
+        tipo: r.tipo,
+        motivo: r.motivo,
+        ingressos: cancelados.length,
+        pedido: transicao.ok ? alvo : pedido.status,
+      },
+    });
+  });
+}
+
+/**
+ * Retoma devoluções que ficaram no meio do caminho: registradas e não
+ * efetivadas, ou ainda `processing` na operadora. Roda a cada minuto. O
+ * intervalo de 2 minutos deixa a execução original terminar antes.
+ */
+export async function reconciliarReembolsos(
+  filtro: { estornoEventoId?: string } = {},
+  limite = 10,
+): Promise<{ conferidos: number; pendentes: number }> {
+  const db = serviceDb();
+  const linhas = (await db.execute(sql`
+    select id from refunds
+     where (efetivado_em is null or status = 'processing')
+       and status <> 'failed'
+       ${filtro.estornoEventoId ? sql`and estorno_evento_id = ${filtro.estornoEventoId}` : sql`and atualizado_em < now() - interval '2 minutes'`}
+     order by solicitado_em
+     limit ${limite}
+  `)) as unknown as { id: string }[];
+
+  let pendentes = 0;
+  for (const { id } of linhas) {
+    const r = await efetivarReembolso(id);
+    if (!r.ok && r.pendente) pendentes += 1;
+  }
+  return { conferidos: linhas.length, pendentes };
 }
 
 /**

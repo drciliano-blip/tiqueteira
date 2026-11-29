@@ -73,6 +73,17 @@ export type JobPendente = {
 export async function reservarJobs(nome: NomeJob, limite = 20): Promise<JobPendente[]> {
   const db = serviceDb();
 
+  // Travado em 'running' sem tentativas sobrando: vira 'dead' (alerta), em
+  // vez de ficar invisível para sempre.
+  await db.execute(sql`
+    update jobs
+       set status = 'dead', ultimo_erro = coalesce(ultimo_erro, 'parou no meio da execução')
+     where nome = ${nome}
+       and status = 'running'
+       and tentativas >= max_tentativas
+       and proxima_tentativa_em < now() - interval '5 minutes'
+  `);
+
   const linhas = (await db.execute(sql`
     with proximos as (
       select id from jobs
@@ -140,12 +151,15 @@ export async function resumoDaFila(): Promise<{
   pendentes: number;
   falhando: number;
   mortos: number;
+  /** Em 'running' há mais de 5 minutos: a função morreu no meio. */
+  travados: number;
 }> {
   const [linha] = await serviceDb()
     .select({
       pendentes: sql<number>`count(*) filter (where ${jobs.status} = 'pending')`,
       falhando: sql<number>`count(*) filter (where ${jobs.status} = 'failed')`,
       mortos: sql<number>`count(*) filter (where ${jobs.status} = 'dead')`,
+      travados: sql<number>`count(*) filter (where ${jobs.status} = 'running' and ${jobs.proximaTentativaEm} < now() - interval '5 minutes')`,
     })
     .from(jobs)
     .where(
@@ -161,5 +175,6 @@ export async function resumoDaFila(): Promise<{
     pendentes: Number(linha?.pendentes ?? 0),
     falhando: Number(linha?.falhando ?? 0),
     mortos: Number(linha?.mortos ?? 0),
+    travados: Number(linha?.travados ?? 0),
   };
 }
