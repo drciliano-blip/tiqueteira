@@ -10,6 +10,7 @@ import { cnpjValido, normalizarCnpj } from '@/domain/cpf';
 import { AuthError, requireRole } from '@/lib/auth';
 import { invalidarCachePublico } from '@/lib/cache-publico';
 import { getAuth } from '@/lib/session-cookie';
+import { violouRestricao } from '@/lib/erros-banco';
 
 export type EstadoConfiguracao = { ok?: boolean; erro?: string };
 
@@ -78,7 +79,7 @@ export async function salvarConfiguracoes(
       .set({ ...dados.data, atualizadoEm: new Date() })
       .where(eq(tenants.id, tenantId));
   } catch (e) {
-    if (String(e).includes('tenants_cnpj_key')) {
+    if (violouRestricao(e, 'tenants_cnpj_key')) {
       return { erro: 'Este CNPJ já está cadastrado em outra conta.' };
     }
     throw e;

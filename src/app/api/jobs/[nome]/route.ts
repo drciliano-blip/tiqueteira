@@ -10,6 +10,9 @@ import { devolverPedidosExpirados } from '@/jobs/expirar-reservas';
 import { agendarRepassesPendentes, executarRepassesVencidos } from '@/lib/payouts';
 import { avisarRepasse, type PayloadAvisoRepasse } from '@/jobs/avisar-repasse';
 import { avisarSolicitacao, type PayloadAvisoSolicitacao } from '@/jobs/avisar-solicitacao';
+import { avisarDevolucao, type PayloadAvisoDevolucao } from '@/jobs/avisar-devolucao';
+import { processarEstornoEmMassa, retomarEstornosSemJob } from '@/lib/estornos-evento';
+import { reconciliarReembolsos } from '@/lib/refunds';
 import { env } from '@/lib/env';
 
 /**
@@ -31,6 +34,7 @@ const NOMES: NomeJob[] = [
   'repasses',
   'avisar-repasse',
   'avisos',
+  'estorno-evento',
 ];
 
 /** Comparação em tempo constante: `===` vaza o prefixo acertado pelo tempo. */
@@ -100,8 +104,29 @@ export async function POST(
 
   // Avisos por e-mail que não são ingresso: solicitações do comprador.
   if (nome === 'avisos') {
-    const relatorio = await processarFila('avisar-solicitacao');
+    const relatorio = [
+      ...(await processarFila('avisar-solicitacao')),
+      ...(await processarFila('avisar-devolucao')),
+    ];
     return NextResponse.json({ processados: relatorio.length, relatorio });
+  }
+
+  /**
+   * Devoluções que ficaram no meio do caminho (função que estourou o tempo,
+   * operadora que não respondeu) são retomadas aqui, a cada minuto, com a
+   * mesma chave de idempotência.
+   */
+  if (nome === 'reembolso-automatico') {
+    const reconciliacao = await reconciliarReembolsos();
+    const relatorio = await processarFila(nome);
+    return NextResponse.json({ reconciliacao, processados: relatorio.length, relatorio });
+  }
+
+  // Execução em andamento cujo job morreu (tentativas esgotadas) volta à fila.
+  if (nome === 'estorno-evento') {
+    const retomados = await retomarEstornosSemJob();
+    const relatorio = await processarFila(nome);
+    return NextResponse.json({ retomados, processados: relatorio.length, relatorio });
   }
 
   const relatorio = await processarFila(nome as NomeJob);
@@ -111,7 +136,9 @@ export async function POST(
 async function processarFila(
   nome: NomeJob,
 ): Promise<{ id: string; ok: boolean; detalhe: string }[]> {
-  const pendentes = await reservarJobs(nome);
+  // Um lote de estorno por chamada: cada lote faz até 10 chamadas à PSP e a
+  // função tem 60 s. Os outros esperam o próximo minuto.
+  const pendentes = await reservarJobs(nome, nome === 'estorno-evento' ? 1 : 20);
   const relatorio: { id: string; ok: boolean; detalhe: string }[] = [];
 
   for (const job of pendentes) {
@@ -126,6 +153,13 @@ async function processarFila(
         );
       } else if (job.nome === 'reembolso-automatico') {
         detalhe = await reembolsarPedidosDoEvento(job.payload as PayloadCancelamento);
+      } else if (job.nome === 'estorno-evento') {
+        detalhe = await processarEstornoEmMassa(job.payload as { estornoId: string });
+      } else if (job.nome === 'avisar-devolucao') {
+        detalhe = await avisarDevolucao(
+          job.payload as PayloadAvisoDevolucao,
+          env().NEXT_PUBLIC_APP_URL,
+        );
       } else if (job.nome === 'avisar-solicitacao') {
         detalhe = await avisarSolicitacao(
           job.payload as PayloadAvisoSolicitacao,

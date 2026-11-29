@@ -1299,3 +1299,101 @@ remontava (mudança de tamanho de tela, modo estrito do React), não só quando
 a pessoa digitava. Na página do evento, o clique em "Comprar" podia terminar
 na página inicial em vez do pagamento. Reproduzido no navegador e
 corrigido: a busca só navega depois de digitação, e só se o termo mudou.
+
+---
+
+## ADR-026 — Estorno do evento inteiro por problema na festa
+
+**Data:** 2026-11-29
+**Status:** aceita
+
+**Contexto.** Caso real: a festa teve problema e a casa quis devolver aos
+compradores direto pela plataforma. A ADR-022 já cobria a devolução pedido a
+pedido; para um evento inteiro, seria uma tarde de cliques e a chance de
+esquecer alguém. E o comprador não era avisado: só descobria o estorno na
+fatura.
+
+**Decisão.**
+
+1. **Tela no evento** (`/painel/eventos/<id>/estorno`, dono ou
+   administrador): motivo, **abatimento percentual** (os ingressos continuam
+   valendo) ou **devolução integral** (taxa incluída, ingressos cancelados),
+   relato aos compradores, confirmação explícita. A prévia mostra quantos
+   pedidos e quanto sai, com a mesma conta da execução.
+2. **Execução registrada** em `estornos_evento` (migration `0014`, RLS por
+   tenant), com contadores e lista de falhas. Cada devolução gerada aponta
+   para ela (`refunds.estorno_evento_id`).
+3. **Processada em lotes pela fila** (job `estorno-evento`, cron de minuto),
+   cada devolução pelo mesmo `executarReembolso` da ADR-022: mesma regra,
+   mesma idempotência na PSP, mesma auditoria.
+4. **Retomável sem devolver duas vezes:** pedido que já tem devolução desta
+   execução não entra de novo; pedido que falhou fica em `falhas` e também
+   não. Pedido sem nada a devolver (sem ingresso, ou já devolvido) fica como
+   **ignorado**, não como falha.
+5. **Uma execução por vez** em cada evento (índice único parcial).
+6. **O abatimento incide sobre o que ainda não foi devolvido** de cada pedido
+   (`abatimentoPercentual`), de 0,01% a 99,99%. 100% é a devolução integral.
+7. **Aviso ao comprador** por e-mail (job `avisar-devolucao`, cron `avisos`)
+   em toda devolução por problema no evento, individual ou em massa — exceto
+   quando a devolução fechou uma solicitação do próprio comprador, que já é
+   avisada pela ADR-023.
+8. O estorno sai do repasse do produtor; depois do repasse, sai da reserva de
+   garantia ou vira saldo a descoberto (ADR-021).
+
+**Corrigido no caminho:**
+- O **pagamento simulado recusava estorno de compra feita em outra
+  instância** (outro cold start na Vercel), porque guarda as transações em
+  memória. No site de testes, quase todo estorno falharia. Agora aceita, sem
+  mexer em saldo — só para identificador do provider falso.
+- A detecção de restrição violada no banco olhava o texto da mensagem, mas o
+  Drizzle guarda o nome da restrição em `cause`. "Já há um estorno em
+  andamento" e "CNPJ já cadastrado" caíam em erro genérico.
+- **A visão geral do painel ficava mais larga que o celular** (602 px num
+  aparelho de 412): o texto de leitor de tela da tabela de eventos escapava da
+  rolagem lateral. O navegador reduzia o zoom e o toque no nome do evento caía
+  no lugar errado.
+
+---
+
+### Adendo — devolução que pode ser retomada (revisão de dinheiro)
+
+A função tem 60 s; um lote pode morrer entre gravar a devolução e terminar o
+efeito. Por isso a devolução virou duas fases:
+
+1. **Decisão** (`executarReembolso`, transação com o pedido travado): calcula o
+   valor sob a trava, grava `refunds` como `processing` com chave estável,
+   quantos ingressos cancelar e se avisa o comprador, e a trilha de auditoria.
+2. **Efetivação** (`efetivarReembolso`, repetível): chama a PSP com a MESMA
+   chave e aplica o efeito uma única vez, guardado por `efetivado_em`. O status
+   do pedido é recalculado sob trava pela soma das devoluções e passa pela
+   máquina de estado de `src/domain/order.ts`.
+
+Sem resposta da PSP não é recusa: a devolução fica `processing`, continua
+contando no saldo e é conferida de novo. Só recusa explícita vira `failed`.
+`reconciliarReembolsos` retoma o que ficou no meio a cada minuto (cron
+`reembolso-automatico`) e no começo de cada lote do estorno. A execução só
+conclui depois de tudo efetivado, ou após 1 hora (o que sobrar conta como
+falha). Job travado sem tentativas vira `dead`; execução sem job é
+reenfileirada. A tela de saúde alerta devolução sem confirmação há 1 hora.
+
+## ADR-027 — Minha conta, troca e redefinição de senha
+
+**Data:** 2026-11-29
+**Status:** aceita
+
+**Decisão.**
+
+1. **`/conta`** para quem entra com senha (produtor, equipe, portaria,
+   administração): nome, troca de senha (confere a atual, com limite de
+   tentativas) e "sair de todos os aparelhos". Trocar a senha derruba as
+   **outras** sessões. Link "Minha conta" no painel e na administração.
+2. **"Esqueci minha senha"** (`/esqueci-senha`, link no login): link por
+   e-mail, válido por **1 hora e uma vez**, com só o hash guardado
+   (`password_reset_tokens`, migration `0014`, sem acesso pelo papel da
+   aplicação). A resposta é sempre a mesma, exista a conta ou não. Usar o
+   link derruba **todas** as sessões. Limite de 5 pedidos por 15 minutos, por
+   e-mail e por origem.
+3. O comprador continua sem senha: entra por link em "Meus ingressos".
+
+**Depende do e-mail transacional** (`RESEND_API_KEY`): sem ele, o link é só
+registrado no log do servidor.

@@ -384,6 +384,13 @@ e reclamação procedente: devolução integral ou abatimento, sem prazo, com
 relato por escrito. Ver ADR-022 — **a base legal ainda precisa ser conferida
 em fonte oficial.**
 
+### Estorno do evento inteiro, aviso ao comprador e senhas — ENTREGUES em 29/11/2026
+
+Estorno em massa por problema na festa (abatimento percentual ou integral),
+e-mail ao comprador em toda devolução por problema no evento, Minha conta e
+Esqueci minha senha. Ver ADR-026 e ADR-027. Testes de ponta a ponta em
+`tests/e2e/` (compra Pix, estorno do evento, senha), rodando no celular.
+
 ### ~~Telas que faltavam~~ — ENTREGUES em 14/11/2026
 
 Exportação CSV e público recorrente, cadastro do produtor, recebimento,

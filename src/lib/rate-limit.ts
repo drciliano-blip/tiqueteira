@@ -36,6 +36,8 @@ export const REGRAS = {
   reenvio: { limite: 3, janelaSegundos: 3600 },
   // Cadastro de produtor: cada um cria usuário e conta.
   cadastro: { limite: 5, janelaSegundos: 3600 },
+  // Link de redefinição de senha: sem limite, vira disparador de e-mail.
+  redefinirSenha: { limite: 5, janelaSegundos: 900 },
 } as const satisfies Record<string, Regra>;
 
 export type Acao = keyof typeof REGRAS;

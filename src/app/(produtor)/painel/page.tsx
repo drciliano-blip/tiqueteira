@@ -154,7 +154,13 @@ export default async function Painel() {
               </p>
             </div>
           ) : (
-            <div className="mt-4 overflow-x-auto rounded-cartao border border-line">
+            <div className="relative mt-4 overflow-x-auto rounded-cartao border border-line">
+              {/*
+                `relative` prende o texto de leitor de tela (sr-only, absoluto)
+                a este contêiner. Sem ele, o texto escapava da rolagem lateral
+                e deixava a página mais larga que o celular: o navegador
+                reduzia o zoom e o toque no nome do evento caía no lugar errado.
+              */}
               <table className="w-full min-w-[42rem] text-sm">
                 <thead className="bg-raised text-left text-xs uppercase tracking-wide text-faint">
                   <tr>

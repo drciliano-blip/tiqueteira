@@ -40,6 +40,9 @@ export default async function LayoutPainel({ children }: { children: ReactNode }
             <Link href={`/${ctx.tenant.slug}`} className="text-muted transition hover:text-txt">
               Ver vitrine
             </Link>
+            <Link href="/conta" className="text-muted transition hover:text-txt">
+              Minha conta
+            </Link>
             <form action={sair}>
               <button className="text-muted transition hover:text-txt">Sair</button>
             </form>

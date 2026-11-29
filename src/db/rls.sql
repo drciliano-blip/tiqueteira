@@ -77,7 +77,7 @@ declare
     'orders', 'order_items', 'reservations', 'tickets',
     'payouts', 'refunds', 'chargebacks', 'memberships',
     'event_splits', 'guest_lists', 'guest_list_entries', 'ticket_movimentos',
-    'fila_virtual', 'solicitacoes'
+    'fila_virtual', 'solicitacoes', 'estornos_evento'
   ];
 begin
   foreach t in array tabelas loop
@@ -130,7 +130,7 @@ declare
   t text;
   tabelas text[] := array[
     'users', 'sessions', 'webhook_events', 'jobs', 'tenants',
-    'buyer_access_tokens', 'rate_limits'
+    'buyer_access_tokens', 'rate_limits', 'password_reset_tokens'
   ];
 begin
   foreach t in array tabelas loop

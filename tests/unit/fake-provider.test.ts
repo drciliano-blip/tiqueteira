@@ -472,3 +472,43 @@ describe('instâncias diferentes do provider falso (cada cold start da Vercel)',
     ).resolves.toMatchObject({ status: 'pending' });
   });
 });
+
+describe('estorno de transação criada por outra instância', () => {
+  it('aceita, sem mexer em saldo, e é idempotente', async () => {
+    // Regressão: a compra caiu numa instância e o estorno em outra. A PSP
+    // falsa não conhecia a transação e recusava ("não existe") — no site de
+    // testes, quase todo estorno falharia.
+    const { criarProvider } = await import('@/lib/payments/provider');
+    const a = criarProvider('fake', { producao: false });
+    const b = criarProvider('fake', { producao: false });
+    const tx = await a.createTransaction({
+      idempotencyKey: 'outra-inst',
+      orderId: 'outra-inst',
+      method: 'pix',
+      amount: 11_000,
+      customer: { name: 'C', email: 'c@t.local', document: '52998224725', documentType: 'cpf' },
+      splits: [
+        { providerRecipientId: 'fake_rcpt_op', amount: 1_000, liableForChargeback: false, absorbsProcessingFee: false },
+        { providerRecipientId: 'fake_rcpt_prod', amount: 10_000, liableForChargeback: true, absorbsProcessingFee: true },
+      ],
+    });
+    const entrada = {
+      idempotencyKey: 'rf-outra',
+      providerTransactionId: tx.providerTransactionId,
+      amount: 3_300,
+      reason: 'other' as const,
+    };
+    const r1 = await b.refund(entrada);
+    const r2 = await b.refund(entrada);
+    expect(r1.status).toBe('succeeded');
+    expect(r2.providerRefundId).toBe(r1.providerRefundId);
+  });
+
+  it('identificador que não é do provider falso continua recusado', async () => {
+    const { criarProvider } = await import('@/lib/payments/provider');
+    const b = criarProvider('fake', { producao: false });
+    await expect(
+      b.refund({ idempotencyKey: 'x', providerTransactionId: 'pagarme_123', amount: 100, reason: 'other' }),
+    ).rejects.toThrow(/não existe/);
+  });
+});

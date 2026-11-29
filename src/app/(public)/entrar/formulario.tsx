@@ -50,6 +50,9 @@ export function FormularioLogin({ cadastro }: { cadastro: boolean }) {
             required
             className="mt-1.5 w-full rounded-botao border border-line bg-raised px-3 py-2.5 text-sm focus:border-accent focus:outline-none"
           />
+          <Link href="/esqueci-senha" className="mt-1.5 inline-block text-xs text-muted transition hover:text-accent">
+            Esqueci minha senha
+          </Link>
         </div>
 
         {estado.erro && (
