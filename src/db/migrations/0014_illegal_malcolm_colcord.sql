@@ -36,4 +36,5 @@ ALTER TABLE "password_reset_tokens" ADD CONSTRAINT "password_reset_tokens_user_i
 CREATE INDEX "estornos_evento_event_idx" ON "estornos_evento" USING btree ("event_id","criado_em");--> statement-breakpoint
 CREATE UNIQUE INDEX "estornos_evento_um_ativo_key" ON "estornos_evento" USING btree ("event_id") WHERE status = 'processando';--> statement-breakpoint
 CREATE UNIQUE INDEX "password_reset_tokens_hash_key" ON "password_reset_tokens" USING btree ("token_hash");--> statement-breakpoint
-ALTER TABLE "refunds" ADD CONSTRAINT "refunds_estorno_evento_id_estornos_evento_id_fk" FOREIGN KEY ("estorno_evento_id") REFERENCES "public"."estornos_evento"("id") ON DELETE restrict ON UPDATE no action;
+ALTER TABLE "refunds" ADD CONSTRAINT "refunds_estorno_evento_id_estornos_evento_id_fk" FOREIGN KEY ("estorno_evento_id") REFERENCES "public"."estornos_evento"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
+CREATE UNIQUE INDEX "refunds_estorno_pedido_key" ON "refunds" USING btree ("estorno_evento_id","order_id") WHERE estorno_evento_id is not null;

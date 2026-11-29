@@ -69,6 +69,12 @@ export async function trocarMinhaSenha(input: {
       ),
     );
 
+  // Link de redefinição pedido antes da troca não pode mais valer.
+  await db
+    .update(passwordResetTokens)
+    .set({ usadoEm: new Date() })
+    .where(and(eq(passwordResetTokens.userId, input.userId), isNull(passwordResetTokens.usadoEm)));
+
   await db.insert(auditLog).values({
     userId: input.userId,
     acao: 'senha_trocada',
@@ -161,30 +167,41 @@ export async function redefinirSenha(token: string, nova: string): Promise<Resul
   const problema = validarNova(nova);
   if (problema) return { ok: false, erro: problema };
 
-  const db = serviceDb();
-  // Marca como usado na mesma instrução que confere: dois cliques no mesmo
-  // link não redefinem duas vezes.
-  const [t] = await db
-    .update(passwordResetTokens)
-    .set({ usadoEm: new Date() })
-    .where(
-      and(
-        eq(passwordResetTokens.tokenHash, hash(token)),
-        isNull(passwordResetTokens.usadoEm),
-        gt(passwordResetTokens.expiraEm, new Date()),
-      ),
-    )
-    .returning({ userId: passwordResetTokens.userId });
-  if (!t) return { ok: false, erro: 'Este link expirou ou já foi usado. Peça um novo.' };
-
+  // Hash antes da transação: é lento e não precisa segurar trava.
   const senhaHash = await hashPassword(nova);
-  await db.update(users).set({ senhaHash, atualizadoEm: new Date() }).where(eq(users.id, t.userId));
-  await revokeAllSessions(t.userId);
-  await db.insert(auditLog).values({
-    userId: t.userId,
-    acao: 'senha_redefinida',
-    entidade: 'users',
-    entidadeId: t.userId,
+
+  return serviceDb().transaction(async (tx) => {
+    // Marca como usado na mesma instrução que confere: dois cliques no mesmo
+    // link não redefinem duas vezes.
+    const [t] = await tx
+      .update(passwordResetTokens)
+      .set({ usadoEm: new Date() })
+      .where(
+        and(
+          eq(passwordResetTokens.tokenHash, hash(token)),
+          isNull(passwordResetTokens.usadoEm),
+          gt(passwordResetTokens.expiraEm, new Date()),
+        ),
+      )
+      .returning({ userId: passwordResetTokens.userId });
+    if (!t) return { ok: false, erro: 'Este link expirou ou já foi usado. Peça um novo.' } as const;
+
+    await tx.update(users).set({ senhaHash, atualizadoEm: new Date() }).where(eq(users.id, t.userId));
+    // Os outros links pedidos caem junto, e todas as sessões.
+    await tx
+      .update(passwordResetTokens)
+      .set({ usadoEm: new Date() })
+      .where(and(eq(passwordResetTokens.userId, t.userId), isNull(passwordResetTokens.usadoEm)));
+    await tx
+      .update(sessions)
+      .set({ revogadaEm: new Date() })
+      .where(and(eq(sessions.userId, t.userId), isNull(sessions.revogadaEm)));
+    await tx.insert(auditLog).values({
+      userId: t.userId,
+      acao: 'senha_redefinida',
+      entidade: 'users',
+      entidadeId: t.userId,
+    });
+    return { ok: true } as const;
   });
-  return { ok: true };
 }

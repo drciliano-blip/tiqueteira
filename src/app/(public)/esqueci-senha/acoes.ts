@@ -10,7 +10,13 @@ import { pedirRedefinicao } from '@/lib/senha';
 export type EstadoEsqueci = { enviado?: boolean; erro?: string };
 
 export async function pedirLinkDeSenha(_a: EstadoEsqueci, formData: FormData): Promise<EstadoEsqueci> {
-  const email = z.email('Informe um e-mail válido.').safeParse(formData.get('email'));
+  // Normalizado: "Fulano@X.com " e "fulano@x.com" contam no mesmo limite.
+  const email = z
+    .string()
+    .trim()
+    .toLowerCase()
+    .pipe(z.email('Informe um e-mail válido.'))
+    .safeParse(formData.get('email') ?? '');
   if (!email.success) return { erro: email.error.issues[0]?.message ?? 'E-mail inválido.' };
 
   const cab = await headers();

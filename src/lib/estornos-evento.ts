@@ -22,6 +22,7 @@ import { and, desc, eq, sql } from 'drizzle-orm';
 
 import { serviceDb, withTenant } from '@/db/client';
 import { auditLog, estornosEvento, events } from '@/db/schema';
+import { estadoAoConcluir, podeTransicionarEstorno } from '@/domain/estorno-evento';
 import {
   abatimentoPercentual,
   JUSTIFICATIVA_MINIMA,
@@ -32,7 +33,11 @@ import { enfileirar } from '@/lib/jobs';
 import { executarReembolso } from '@/lib/refunds';
 import { violouRestricao } from '@/lib/erros-banco';
 
-const LOTE = 15;
+/**
+ * Pequeno de propósito: cada pedido é uma chamada à PSP, e a função tem 60 s.
+ * Lote que estoura o tempo morre no meio — é retomado, mas atrasa.
+ */
+const LOTE = 10;
 
 export type Modalidade = 'integral' | 'abatimento';
 
@@ -49,8 +54,28 @@ export type PedidoDeEstornoEmMassa = {
 
 type Linha = Record<string, unknown>;
 
-/** Pedidos que entram: pagos ou com devolução parcial, de qualquer canal. */
-const PEDIDOS_ELEGIVEIS = sql`o.status in ('paid', 'partially_refunded')`;
+/**
+ * Pedidos que entram: online, pagos ou com devolução parcial, com ingresso.
+ *
+ * - Venda de balcão fica de fora: o dinheiro está com a casa, e a devolução é
+ *   à mão. Contá-la como "devolvida" e avisar "volta pelo mesmo meio de
+ *   pagamento" seria falso.
+ * - Pedido pago sem ingresso é Pix que caiu depois de a reserva expirar; a
+ *   devolução dele já é automática (job `pagamento-atrasado`).
+ */
+function elegiveis(tenantId: string, eventId: string) {
+  return sql`o.tenant_id = ${tenantId}
+    and o.event_id = ${eventId}
+    and o.status in ('paid', 'partially_refunded')
+    and o.canal = 'online'
+    and o.provider_transaction_id is not null
+    and exists (select 1 from tickets t where t.order_id = o.id and t.tenant_id = o.tenant_id)`;
+}
+
+/** O que ainda resta do pedido: devolução em andamento já está comprometida. */
+const RESTANTE = sql`o.total_centavos - coalesce((select sum(r.valor_centavos) from refunds r
+                      where r.order_id = o.id and r.tenant_id = o.tenant_id
+                        and r.status in ('succeeded', 'processing')), 0)`;
 
 /**
  * Prévia para a tela: quantos pedidos e quanto sai, antes de confirmar. Usa a
@@ -64,10 +89,9 @@ export async function previaDoEstorno(
 ): Promise<{ pedidos: number; totalCentavos: number }> {
   const linhas = (await withTenant(tenantId, (tx) =>
     tx.execute(sql`
-      select o.total_centavos - coalesce((select sum(r.valor_centavos) from refunds r
-                                           where r.order_id = o.id and r.status = 'succeeded'), 0) as restante
+      select ${RESTANTE} as restante
         from orders o
-       where o.event_id = ${eventId} and ${PEDIDOS_ELEGIVEIS}
+       where ${elegiveis(tenantId, eventId)}
     `),
   )) as unknown as Linha[];
 
@@ -189,12 +213,10 @@ export async function processarEstornoEmMassa(payload: { estornoId: string }): P
 
   const pedidos = (await db.execute(sql`
     select o.id,
-           o.total_centavos - coalesce((select sum(r.valor_centavos) from refunds r
-                                         where r.order_id = o.id and r.status = 'succeeded'), 0) as restante,
-           (select count(*) from tickets t where t.order_id = o.id) as ingressos
+           ${RESTANTE} as restante,
+           (select count(*) from tickets t where t.order_id = o.id and t.tenant_id = o.tenant_id) as ingressos
       from orders o
-     where o.event_id = ${e.eventId}
-       and ${PEDIDOS_ELEGIVEIS}
+     where ${elegiveis(e.tenantId, e.eventId)}
        and not exists (select 1 from refunds r where r.order_id = o.id and r.estorno_evento_id = ${e.id})
        ${falhasAnteriores.length > 0 ? sql`and o.id not in ${falhasAnteriores}` : sql``}
      order by o.criado_em
@@ -204,10 +226,24 @@ export async function processarEstornoEmMassa(payload: { estornoId: string }): P
   if (pedidos.length === 0) {
     // Pedido ignorado (sem nada a devolver) não é falha: não muda o status.
     const falhas = (e.falhas as { ignorado?: boolean }[]).filter((f) => !f.ignorado).length;
+    const final = estadoAoConcluir(falhas);
+    if (!podeTransicionarEstorno(e.status, final)) return `estorno ${e.id}: transição inválida`;
+
+    // Totais pelas devoluções de verdade, não por contador: um lote que morreu
+    // no meio deixa devoluções feitas que o contador não somou.
+    const [totais] = (await db.execute(sql`
+      select count(*)::int as pedidos, coalesce(sum(valor_centavos), 0)::int as valor
+        from refunds
+       where estorno_evento_id = ${e.id} and tenant_id = ${e.tenantId}
+         and status in ('succeeded', 'processing')
+    `)) as unknown as { pedidos: number; valor: number }[];
+
     await db
       .update(estornosEvento)
       .set({
-        status: falhas > 0 ? 'concluido_com_falhas' : 'concluido',
+        status: final,
+        pedidosDevolvidos: totais?.pedidos ?? 0,
+        valorDevolvidoCentavos: totais?.valor ?? 0,
         concluidoEm: new Date(),
         atualizadoEm: new Date(),
       })
@@ -220,12 +256,12 @@ export async function processarEstornoEmMassa(payload: { estornoId: string }): P
       entidadeId: e.eventId,
       depois: {
         estornoId: e.id,
-        pedidosDevolvidos: e.pedidosDevolvidos,
-        valorDevolvidoCentavos: e.valorDevolvidoCentavos,
+        pedidosDevolvidos: totais?.pedidos ?? 0,
+        valorDevolvidoCentavos: totais?.valor ?? 0,
         falhas,
       },
     });
-    return `estorno ${e.id} concluído: ${e.pedidosDevolvidos} pedidos`;
+    return `estorno ${e.id} concluído: ${totais?.pedidos ?? 0} pedidos`;
   }
 
   let devolvidos = 0;
@@ -237,7 +273,9 @@ export async function processarEstornoEmMassa(payload: { estornoId: string }): P
     const restante = Number(p.restante);
     const ingressos = Number(p.ingressos);
 
-    const abatimento =
+    // Só para decidir se há o que devolver; o valor de verdade é calculado
+    // em executarReembolso, sob a trava do pedido.
+    const abatimentoEstimado =
       e.modalidade === 'abatimento' ? abatimentoPercentual(restante, e.percentualBps!) : undefined;
     /**
      * Sem ingresso ou sem saldo: nada a devolver por aqui. Pedido pago sem
@@ -245,7 +283,7 @@ export async function processarEstornoEmMassa(payload: { estornoId: string }): P
      * já é automática (job `pagamento-atrasado`). Fica registrado como
      * ignorado, não como falha, e não é tentado de novo.
      */
-    if (restante <= 0 || ingressos === 0 || abatimento === 0) {
+    if (restante <= 0 || ingressos === 0 || abatimentoEstimado === 0) {
       novasFalhas.push({ orderId, erro: 'Nada a devolver neste pedido.', ignorado: true });
       continue;
     }
@@ -257,10 +295,10 @@ export async function processarEstornoEmMassa(payload: { estornoId: string }): P
       motivo: e.problema === 'evento_nao_realizado' ? 'event_canceled' : 'other',
       solicitadoPor: e.solicitadoPor,
       estornoEventoId: e.id,
+      ...(e.modalidade === 'abatimento' ? { abatimentoPercentualBps: e.percentualBps! } : {}),
       problema: {
         problema: e.problema,
         modalidade: e.modalidade as Modalidade,
-        ...(abatimento !== undefined ? { abatimentoCentavos: abatimento } : {}),
         justificativa: e.justificativa,
       },
     });
@@ -268,6 +306,11 @@ export async function processarEstornoEmMassa(payload: { estornoId: string }): P
     if (r.ok) {
       devolvidos += 1;
       valor += r.valorCentavos;
+    } else if (r.jaSolicitado) {
+      // Outro processamento desta execução chegou antes: já está devolvido.
+      continue;
+    } else if (r.erro === 'Nada a devolver neste pedido.') {
+      novasFalhas.push({ orderId, erro: r.erro, ignorado: true });
     } else {
       novasFalhas.push({ orderId, erro: r.erro });
     }

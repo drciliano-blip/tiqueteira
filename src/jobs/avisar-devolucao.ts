@@ -7,7 +7,7 @@
  */
 import 'server-only';
 
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 
 import { serviceDb } from '@/db/client';
 import { events, orders, refunds, solicitacoes, tenants } from '@/db/schema';
@@ -25,8 +25,10 @@ export async function avisarDevolucao(
   const [r] = await db
     .select({
       tipo: refunds.tipo,
+      canal: orders.canal,
       valor: refunds.valorCentavos,
       status: refunds.status,
+      tenantId: refunds.tenantId,
       relato: refunds.observacao,
       incluiConveniencia: refunds.incluiConveniencia,
       orderId: refunds.orderId,
@@ -36,20 +38,24 @@ export async function avisarDevolucao(
       casa: tenants.nome,
     })
     .from(refunds)
-    .innerJoin(orders, eq(orders.id, refunds.orderId))
-    .innerJoin(events, eq(events.id, orders.eventId))
+    .innerJoin(orders, and(eq(orders.id, refunds.orderId), eq(orders.tenantId, refunds.tenantId)))
+    .innerJoin(events, and(eq(events.id, orders.eventId), eq(events.tenantId, refunds.tenantId)))
     .innerJoin(tenants, eq(tenants.id, refunds.tenantId))
     .where(eq(refunds.id, payload.refundId))
     .limit(1);
 
   if (!r) return `devolução ${payload.refundId} não existe`;
   if (!r.email) return 'pedido sem e-mail (venda de balcão)';
-  if (r.status !== 'succeeded') return `devolução ainda ${r.status}`;
+  // Ainda na operadora: falha de propósito para o job tentar de novo depois.
+  if (r.status === 'processing' || r.status === 'requested') {
+    throw new Error(`devolução ainda ${r.status}`);
+  }
+  if (r.status !== 'succeeded') return `devolução ${r.status}: sem aviso`;
 
   const [solicitacao] = await db
     .select({ id: solicitacoes.id })
     .from(solicitacoes)
-    .where(eq(solicitacoes.refundId, payload.refundId))
+    .where(and(eq(solicitacoes.refundId, payload.refundId), eq(solicitacoes.tenantId, r.tenantId)))
     .limit(1);
   if (solicitacao) return 'avisado pela solicitação';
 
@@ -65,7 +71,7 @@ export async function avisarDevolucao(
 <p style="margin-top:8px;color:#8a8b99;">${esc(r.evento)} · pedido nº ${r.numero} · ${esc(motivo)}</p>
 ${r.relato ? `<p style="margin-top:12px;white-space:pre-wrap;">${esc(r.relato)}</p>` : ''}
 <p style="margin-top:12px;color:#8a8b99;">
-  O valor volta pelo mesmo meio de pagamento da compra, no prazo da operadora.
+  ${r.canal === 'online' ? 'O valor volta pelo mesmo meio de pagamento da compra, no prazo da operadora.' : 'A compra foi feita no balcão: a casa combina com você como o valor é devolvido.'}
   ${r.incluiConveniencia ? 'A taxa de conveniência foi devolvida junto.' : 'Os ingressos continuam válidos.'}
 </p>
 <div style="margin-top:24px;">

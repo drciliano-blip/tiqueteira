@@ -1,5 +1,5 @@
 {
-  "id": "3e95cf1d-dcba-4e22-af5b-82062f804ebf",
+  "id": "3edb10d4-76bf-4d8d-80e6-6ebffb0e78c7",
   "prevId": "a481478b-659c-4916-9e37-36a253531d0e",
   "version": "7",
   "dialect": "postgresql",
@@ -3439,6 +3439,28 @@
             }
           ],
           "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "refunds_estorno_pedido_key": {
+          "name": "refunds_estorno_pedido_key",
+          "columns": [
+            {
+              "expression": "estorno_evento_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "order_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "estorno_evento_id is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}

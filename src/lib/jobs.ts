@@ -77,15 +77,19 @@ export async function reservarJobs(nome: NomeJob, limite = 20): Promise<JobPende
     with proximos as (
       select id from jobs
        where nome = ${nome}
-         and status in ('pending', 'failed')
-         and proxima_tentativa_em <= now()
          and tentativas < max_tentativas
+         and (
+           (status in ('pending', 'failed') and proxima_tentativa_em <= now())
+           -- Função que morreu no meio (tempo esgotado) deixa o job 'running'
+           -- para sempre. Passados 5 minutos da reserva, ele volta à fila.
+           or (status = 'running' and proxima_tentativa_em < now() - interval '5 minutes')
+         )
        order by proxima_tentativa_em
        limit ${limite}
        for update skip locked
     )
     update jobs j
-       set status = 'running', tentativas = j.tentativas + 1
+       set status = 'running', tentativas = j.tentativas + 1, proxima_tentativa_em = now()
       from proximos p
      where j.id = p.id
     returning j.id, j.nome, j.payload, j.tentativas, j.max_tentativas

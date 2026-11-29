@@ -1058,6 +1058,10 @@ export const refunds = pgTable(
     index('refunds_order_idx').on(t.orderId),
     index('refunds_ticket_idx').on(t.ticketId),
     index('refunds_status_idx').on(t.status),
+    // No estorno em massa, uma devolução por pedido por execução (ADR-026).
+    uniqueIndex('refunds_estorno_pedido_key')
+      .on(t.estornoEventoId, t.orderId)
+      .where(sql`estorno_evento_id is not null`),
     check('refunds_valor_ck', sql`${t.valorCentavos} > 0`),
   ],
 );

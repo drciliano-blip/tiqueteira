@@ -217,7 +217,7 @@ describe('aviso de devolução ao comprador', () => {
 });
 
 describe('pedido sem nada a devolver', () => {
-  it('fica como ignorado e não marca a execução como com falhas', async () => {
+  it('pedido sem ingresso fica de fora e não marca a execução como com falhas', async () => {
     const { eventId, orderIds } = await eventoComVendas(2);
     // Um dos pedidos pagos não tem ingresso (Pix pago depois de a reserva expirar).
     await db.execute(sql`delete from tickets where order_id = ${orderIds[0]!}`);
@@ -228,6 +228,92 @@ describe('pedido sem nada a devolver', () => {
     await processarAteAcabar(r.id);
     const [e] = await linhas(sql`select status, pedidos_devolvidos, falhas from estornos_evento where id = ${r.id}`);
     expect(e).toMatchObject({ status: 'concluido', pedidos_devolvidos: 1 });
-    expect(e!.falhas).toEqual([{ orderId: orderIds[0], erro: 'Nada a devolver neste pedido.', ignorado: true }]);
+    // Não entra: a devolução dele é a automática do Pix atrasado.
+    expect(e!.falhas).toEqual([]);
+    const [semIngresso] = await linhas(sql`select count(*)::int as n from refunds where order_id = ${orderIds[0]!}`);
+    expect(semIngresso).toMatchObject({ n: 0 });
+  });
+});
+
+describe('regressões da revisão (revisor-dinheiro)', () => {
+  it('dois processamentos ao mesmo tempo não devolvem duas vezes o abatimento', async () => {
+    const { eventId, orderIds } = await eventoComVendas(4);
+    const r = (await iniciarEstornoEmMassa({
+      tenantId, eventId, problema: 'servico_diferente_do_ofertado', modalidade: 'abatimento',
+      percentualBps: 3_000, justificativa: RELATO, solicitadoPor: null,
+    })) as { id: string };
+
+    // Duas cadeias do mesmo lote, juntas (cron sobreposto, job retentado).
+    for (let i = 0; i < 6; i++) {
+      await Promise.all([processarEstornoEmMassa({ estornoId: r.id }), processarEstornoEmMassa({ estornoId: r.id })]);
+    }
+
+    const porPedido = await linhas(sql`
+      select order_id, sum(valor_centavos)::int as total, count(*)::int as n
+        from refunds where order_id in ${orderIds} group by order_id
+    `);
+    expect(porPedido).toHaveLength(4);
+    for (const p of porPedido) expect(p).toMatchObject({ total: 6_600, n: 1 });
+  });
+
+  it('devolução ainda em processamento conta: a soma nunca passa do total do pedido', async () => {
+    const { eventId, orderIds } = await eventoComVendas(1);
+    // Um abatimento anterior ainda não confirmado pela operadora.
+    await db.execute(sql`
+      insert into refunds (tenant_id, order_id, motivo, valor_centavos, status, idempotency_key)
+      values (${tenantId}, ${orderIds[0]!}, 'other', 3300, 'processing', ${`rf-proc-${sufixo}-${numero}`})
+    `);
+    const r = (await iniciarEstornoEmMassa({
+      tenantId, eventId, problema: 'evento_nao_realizado', modalidade: 'integral',
+      justificativa: RELATO, solicitadoPor: null,
+    })) as { id: string };
+    await processarAteAcabar(r.id);
+    const [s] = await linhas(sql`
+      select sum(valor_centavos)::int as total from refunds
+       where order_id = ${orderIds[0]!} and status in ('processing', 'succeeded')
+    `);
+    expect(s!.total).toBeLessThanOrEqual(22_000);
+  });
+
+  it('venda de balcão não entra no estorno em massa', async () => {
+    const { eventId } = await eventoComVendas(1);
+    numero += 1;
+    const [o] = await linhas(sql`
+      insert into orders (tenant_id, event_id, numero, comprador_nome, comprador_email, subtotal_centavos,
+                          total_centavos, valor_produtor_centavos, valor_operador_centavos,
+                          taxa_conveniencia_bps_snapshot, comissao_bps_snapshot, status, idempotency_key,
+                          canal, metodo_externo, pago_em)
+      values (${tenantId}, ${eventId}, ${numero}, 'Balcão', 'b@t.local', 8000, 8000, 8000, 0, 0, 0, 'paid',
+              ${`est_pdv_${sufixo}_${numero}`}, 'pdv', 'dinheiro', now())
+      returning id
+    `);
+    expect(await previaDoEstorno(tenantId, eventId, 'integral')).toMatchObject({ pedidos: 1 });
+    const r = (await iniciarEstornoEmMassa({
+      tenantId, eventId, problema: 'evento_nao_realizado', modalidade: 'integral',
+      justificativa: RELATO, solicitadoPor: null,
+    })) as { id: string };
+    await processarAteAcabar(r.id);
+    const [n] = await linhas(sql`select count(*)::int as n from refunds where order_id = ${o!.id as string}`);
+    expect(n!.n).toBe(0);
+  });
+
+  it('prévia não conta pedido sem ingresso, igual à execução', async () => {
+    const { eventId, orderIds } = await eventoComVendas(2);
+    await db.execute(sql`delete from tickets where order_id = ${orderIds[0]!}`);
+    expect(await previaDoEstorno(tenantId, eventId, 'integral')).toEqual({ pedidos: 1, totalCentavos: 22_000 });
+  });
+});
+
+describe('fila: tarefa abandonada no meio', () => {
+  it('tarefa em execução há mais de 5 minutos volta para a fila', async () => {
+    const { reservarJobs } = await import('@/lib/jobs');
+    const [j] = await linhas(sql`
+      insert into jobs (nome, payload, status, tentativas, proxima_tentativa_em, dedupe_key)
+      values ('estorno-evento', '{"estornoId":"00000000-0000-0000-0000-000000000000"}'::jsonb, 'running', 1,
+              now() - interval '10 minutes', ${`abandonada-${sufixo}`})
+      returning id
+    `);
+    const pegas = await reservarJobs('estorno-evento', 50);
+    expect(pegas.map((p) => p.id)).toContain(j!.id);
   });
 });

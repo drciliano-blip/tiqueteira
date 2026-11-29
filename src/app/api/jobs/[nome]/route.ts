@@ -117,7 +117,9 @@ export async function POST(
 async function processarFila(
   nome: NomeJob,
 ): Promise<{ id: string; ok: boolean; detalhe: string }[]> {
-  const pendentes = await reservarJobs(nome);
+  // Um lote de estorno por chamada: cada lote faz até 10 chamadas à PSP e a
+  // função tem 60 s. Os outros esperam o próximo minuto.
+  const pendentes = await reservarJobs(nome, nome === 'estorno-evento' ? 1 : 20);
   const relatorio: { id: string; ok: boolean; detalhe: string }[] = [];
 
   for (const job of pendentes) {

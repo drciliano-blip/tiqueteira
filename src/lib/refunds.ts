@@ -19,9 +19,10 @@ import 'server-only';
 
 import { and, eq, inArray, sql } from 'drizzle-orm';
 
-import { serviceDb } from '@/db/client';
+import { serviceDb, type Database } from '@/db/client';
 import { auditLog, events, orders, refunds, tickets } from '@/db/schema';
 import {
+  abatimentoPercentual,
   avaliarReembolso,
   reembolsoManual,
   reembolsoPorProblema,
@@ -49,27 +50,96 @@ export type PedidoDeReembolso = {
   problema?: PedidoPorProblema;
   /** Estorno em massa que originou esta devolução (ADR-026). */
   estornoEventoId?: string;
+  /**
+   * Abatimento em percentual do que ainda resta do pedido (estorno em massa).
+   * É convertido em centavos AQUI, sob a trava do pedido — calcular antes,
+   * fora da trava, deixava duas execuções simultâneas devolverem duas vezes.
+   */
+  abatimentoPercentualBps?: number;
 };
 
 export type ResultadoReembolso =
   | { ok: true; refundId: string; valorCentavos: number; tipo: TipoReembolso }
-  | { ok: false; erro: string };
+  | { ok: false; erro: string; jaSolicitado?: boolean };
 
 export async function executarReembolso(
   pedido: PedidoDeReembolso,
 ): Promise<ResultadoReembolso> {
   const db = serviceDb();
 
-  const carregado = await carregarPedido(db, pedido.orderId, pedido.quantidade);
-  if (!carregado.ok) return { ok: false, erro: carregado.erro };
-  const { dados, validos, jaReembolsado, contexto } = carregado;
-  if (dados.tenantId !== pedido.tenantId) return { ok: false, erro: 'Pedido não encontrado.' };
+  /**
+   * Ler o que já foi devolvido, decidir o valor e gravar a intenção acontecem
+   * numa transação só, com a linha do pedido travada (`for update`). Duas
+   * devoluções do mesmo pedido ao mesmo tempo — estorno em massa reprocessado,
+   * cron sobreposto, produtor clicando enquanto o lote roda — passam uma de
+   * cada vez, e a segunda já enxerga a primeira. A chamada à PSP fica fora da
+   * transação: trava de banco não pode esperar rede.
+   */
+  const preparado = await db.transaction(async (tx) => {
+    const carregado = await carregarPedido(tx, pedido.orderId, pedido.quantidade, { travar: true });
+    if (!carregado.ok) return { ok: false as const, erro: carregado.erro };
+    const { dados, validos, jaReembolsado, contexto } = carregado;
+    if (dados.tenantId !== pedido.tenantId) return { ok: false as const, erro: 'Pedido não encontrado.' };
 
-  const decisao: Decisao = pedido.problema
-    ? reembolsoPorProblema(contexto, pedido.problema)
-    : pedido.manual
-      ? reembolsoManual(contexto)
-      : avaliarReembolso(contexto);
+    let problema = pedido.problema;
+    if (problema && pedido.abatimentoPercentualBps !== undefined) {
+      const restante = dados.totalCentavos - jaReembolsado;
+      const valor = abatimentoPercentual(restante, pedido.abatimentoPercentualBps);
+      if (valor <= 0) return { ok: false as const, erro: 'Nada a devolver neste pedido.' };
+      problema = { ...problema, abatimentoCentavos: valor };
+    }
+
+    const decisao: Decisao = problema
+      ? reembolsoPorProblema(contexto, problema)
+      : pedido.manual
+        ? reembolsoManual(contexto)
+        : avaliarReembolso(contexto);
+
+    if (!decisao.permitido) return { ok: false as const, erro: decisao.explicacao };
+
+    /**
+     * Chave estável: no estorno em massa, uma devolução por pedido por
+     * execução, aconteça o que acontecer. Fora dele, a chave carrega o que já
+     * tinha sido devolvido — o mesmo pedido idêntico repetido não duplica.
+     */
+    const idempotencyKey = pedido.estornoEventoId
+      ? `rf:estorno:${pedido.estornoEventoId}:${pedido.orderId}`
+      : `rf:${pedido.orderId}:${jaReembolsado}:${decisao.valorCentavos}`;
+
+    const [registro] = await tx
+      .insert(refunds)
+      .values({
+        tenantId: pedido.tenantId,
+        orderId: pedido.orderId,
+        motivo: pedido.motivo,
+        tipo: decisao.tipo,
+        incluiConveniencia: decisao.incluiConveniencia,
+        observacao: problema?.justificativa ?? pedido.observacao ?? decisao.explicacao,
+        valorCentavos: decisao.valorCentavos,
+        status: 'processing',
+        idempotencyKey,
+        solicitadoPor: pedido.solicitadoPor ?? null,
+        estornoEventoId: pedido.estornoEventoId ?? null,
+      })
+      .onConflictDoNothing()
+      .returning({ id: refunds.id });
+
+    if (!registro) {
+      // A chave já existia: este mesmo reembolso já foi pedido.
+      return { ok: false as const, erro: 'Este reembolso já foi solicitado.', jaSolicitado: true };
+    }
+
+    return { ok: true as const, dados, validos, jaReembolsado, decisao, idempotencyKey, registro, problema };
+  });
+
+  if (!preparado.ok) {
+    return {
+      ok: false,
+      erro: preparado.erro,
+      ...('jaSolicitado' in preparado && preparado.jaSolicitado ? { jaSolicitado: true } : {}),
+    };
+  }
+  const { dados, validos, jaReembolsado, decisao, idempotencyKey, registro } = preparado;
 
   /**
    * Abatimento mantém o ingresso: o serviço foi prestado, só que pior do que
@@ -78,39 +148,12 @@ export async function executarReembolso(
    */
   const cancelaIngressos = pedido.problema?.modalidade !== 'abatimento';
 
-  if (!decisao.permitido) return { ok: false, erro: decisao.explicacao };
-
   /**
    * Venda de bilheteria não passou pela PSP: o dinheiro está com a casa, em
    * espécie ou na maquininha dela. Registrar aqui e devolver na mão é o único
    * caminho honesto — pedir estorno à PSP de algo que ela não recebeu falha.
    */
   const semTransacao = !dados.providerTransactionId || dados.canal !== 'online';
-
-  const idempotencyKey = `rf:${pedido.orderId}:${jaReembolsado}:${decisao.valorCentavos}`;
-
-  const [registro] = await db
-    .insert(refunds)
-    .values({
-      tenantId: pedido.tenantId,
-      orderId: pedido.orderId,
-      motivo: pedido.motivo,
-      tipo: decisao.tipo,
-      incluiConveniencia: decisao.incluiConveniencia,
-      observacao: pedido.problema?.justificativa ?? pedido.observacao ?? decisao.explicacao,
-      valorCentavos: decisao.valorCentavos,
-      status: 'processing',
-      idempotencyKey,
-      solicitadoPor: pedido.solicitadoPor ?? null,
-      estornoEventoId: pedido.estornoEventoId ?? null,
-    })
-    .onConflictDoNothing()
-    .returning({ id: refunds.id });
-
-  if (!registro) {
-    // A chave já existia: este mesmo reembolso já foi pedido.
-    return { ok: false, erro: 'Este reembolso já foi solicitado.' };
-  }
 
   if (!semTransacao) {
     try {
@@ -236,8 +279,15 @@ export async function executarReembolso(
  * Lê o pedido e monta o contexto da decisão. Compartilhado entre a execução
  * e a simulação que o comprador vê antes de confirmar.
  */
-async function carregarPedido(db: ReturnType<typeof serviceDb>, orderId: string, quantidade: number) {
-  const [dados] = await db
+type Executor = Pick<Database, 'select'>;
+
+async function carregarPedido(
+  db: Executor,
+  orderId: string,
+  quantidade: number,
+  opcoes: { travar?: boolean } = {},
+) {
+  const consulta = db
     .select({
       id: orders.id,
       tenantId: orders.tenantId,
@@ -258,6 +308,7 @@ async function carregarPedido(db: ReturnType<typeof serviceDb>, orderId: string,
     .innerJoin(events, eq(events.id, orders.eventId))
     .where(eq(orders.id, orderId))
     .limit(1);
+  const [dados] = opcoes.travar ? await consulta.for('update', { of: orders }) : await consulta;
 
   if (!dados) return { ok: false as const, erro: 'Pedido não encontrado.' };
   if (dados.status !== 'paid' && dados.status !== 'partially_refunded') {
@@ -274,7 +325,9 @@ async function carregarPedido(db: ReturnType<typeof serviceDb>, orderId: string,
   const [somaAnterior] = await db
     .select({ total: sql<number>`coalesce(sum(${refunds.valorCentavos}), 0)` })
     .from(refunds)
-    .where(and(eq(refunds.orderId, orderId), eq(refunds.status, 'succeeded')));
+    // `processing` conta: estorno pedido e ainda não confirmado pela operadora
+    // já está comprometido. Sem isto, um segundo pedido somava acima do total.
+    .where(and(eq(refunds.orderId, orderId), inArray(refunds.status, ['succeeded', 'processing'])));
 
   const jaReembolsado = Number(somaAnterior?.total ?? 0);
 

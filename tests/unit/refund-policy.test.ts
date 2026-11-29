@@ -336,3 +336,14 @@ describe('abatimento percentual do estorno em massa (ADR-026)', () => {
     expect(() => abatimentoPercentual(10_000, 12.5)).toThrow();
   });
 });
+
+describe('máquina de estado do estorno em massa', () => {
+  it('só sai de processando, e para um dos dois fins', async () => {
+    const { podeTransicionarEstorno, estadoAoConcluir } = await import('@/domain/estorno-evento');
+    expect(podeTransicionarEstorno('processando', 'concluido')).toBe(true);
+    expect(podeTransicionarEstorno('concluido', 'processando')).toBe(false);
+    expect(podeTransicionarEstorno('concluido_com_falhas', 'concluido')).toBe(false);
+    expect(estadoAoConcluir(0)).toBe('concluido');
+    expect(estadoAoConcluir(2)).toBe('concluido_com_falhas');
+  });
+});
