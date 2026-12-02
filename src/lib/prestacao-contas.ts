@@ -50,6 +50,8 @@ export type PrestacaoDeContas = {
       tipo: string;
       precoCentavos: number;
       vendidos: number;
+      /** Ingressos de lista de convidados ou cortesia: saíram sem venda. */
+      cortesias: number;
       brutoCentavos: number;
       ativos: number;
       cancelados: number;
@@ -68,7 +70,8 @@ export type PrestacaoDeContas = {
     operadorCentavos: number;
     produtorCentavos: number;
     devolucoes: { quantidade: number; valorCentavos: number; emAndamentoCentavos: number };
-    chargebacks: { quantidade: number; valorCentavos: number; perdidosCentavos: number };
+    /** Pedidos contestados no cartão: o valor que não foi devolvido antes da contestação. */
+    chargebacks: { quantidade: number; valorCentavos: number };
     repasses: {
       tranche: string;
       metodo: string;
@@ -100,7 +103,9 @@ export type PrestacaoDeContas = {
     registradosOffline: number;
     primeiraEntrada: Date | null;
     ultimaEntrada: Date | null;
-    picoLotacao: number;
+    /** Null quando o evento não registra saída: sem saída, não há como saber quantos estavam dentro. */
+    picoLotacao: number | null;
+    /** Início da faixa de 15 minutos em que ocorreu o pico. */
     picoEm: Date | null;
     porTipo: { nome: string; ativos: number; entraram: number }[];
     porAparelho: { aparelho: string; checkIns: number; saidas: number }[];
@@ -131,7 +136,7 @@ export async function montarPrestacaoDeContas(
 
     const [ev] = await q(sql`
       select e.titulo, e.data_inicio, e.data_fim, e.status, e.capacidade, e.classificacao_etaria,
-             e.cancelado_em, e.cancelado_motivo, e.cota_meia_bps,
+             e.cancelado_em, e.cancelado_motivo, e.cota_meia_bps, e.controla_saida,
              v.nome as local_nome, v.endereco, v.cidade, v.uf, v.capacidade_maxima,
              t.nome as produtor_nome, t.razao_social, t.cnpj
         from events e
@@ -145,14 +150,18 @@ export async function montarPrestacaoDeContas(
     // borderô mostra o que foi vendido; as devoluções aparecem à parte.
     const PAGOS = sql`o.tenant_id = ${tenantId} and o.event_id = ${eventId} and o.pago_em is not null
                       and o.status in ('paid', 'partially_refunded', 'refunded', 'chargeback')`;
+    // Convidado de lista e cortesia: o ingresso existe, mas não houve venda.
+    const CORTESIA = sql`(o.canal = 'lista' or o.metodo_externo is not distinct from 'cortesia')`;
 
     const porTipo = await q(sql`
       select tt.nome, tt.lote, tt.tipo, tt.preco_centavos,
              coalesce((select sum(oi.quantidade) from order_items oi join orders o on o.id = oi.order_id
-                        where oi.ticket_type_id = tt.id and ${PAGOS}), 0)::int as vendidos,
+                        where oi.ticket_type_id = tt.id and ${PAGOS} and not ${CORTESIA}), 0)::int as vendidos,
+             coalesce((select sum(oi.quantidade) from order_items oi join orders o on o.id = oi.order_id
+                        where oi.ticket_type_id = tt.id and ${PAGOS} and ${CORTESIA}), 0)::int as cortesias,
              coalesce((select sum(oi.quantidade * oi.preco_unitario_centavos_snapshot)
                          from order_items oi join orders o on o.id = oi.order_id
-                        where oi.ticket_type_id = tt.id and ${PAGOS}), 0)::bigint as bruto,
+                        where oi.ticket_type_id = tt.id and ${PAGOS} and not ${CORTESIA}), 0)::bigint as bruto,
              (select count(*) from tickets t where t.ticket_type_id = tt.id and t.tenant_id = tt.tenant_id
                  and t.status in ('valido', 'usado'))::int as ativos,
              (select count(*) from tickets t where t.ticket_type_id = tt.id and t.tenant_id = tt.tenant_id
@@ -175,7 +184,7 @@ export async function montarPrestacaoDeContas(
     `);
 
     const [fin] = await q(sql`
-      select count(*)::int as pedidos,
+      select (count(*) filter (where not ${CORTESIA}))::int as pedidos,
              coalesce(sum(o.total_centavos), 0)::bigint as bruto,
              coalesce(sum(o.total_centavos) filter (where o.canal = 'online'), 0)::bigint as bruto_online,
              coalesce(sum(o.total_centavos) filter (where o.canal <> 'online'), 0)::bigint as bruto_balcao,
@@ -196,12 +205,15 @@ export async function montarPrestacaoDeContas(
        where r.tenant_id = ${tenantId} and o.event_id = ${eventId}
     `);
 
+    // Contestação pelo status do pedido, como o Financeiro e o repasse
+    // (domain/payout.ts): o que foi contestado é o total menos o já devolvido.
     const [cb] = await q(sql`
       select count(*)::int as quantidade,
-             coalesce(sum(c.valor_centavos), 0)::bigint as valor,
-             coalesce(sum(c.valor_centavos) filter (where c.status = 'perdido'), 0)::bigint as perdidos
-        from chargebacks c join orders o on o.id = c.order_id and o.tenant_id = c.tenant_id
-       where c.tenant_id = ${tenantId} and o.event_id = ${eventId}
+             coalesce(sum(o.total_centavos - coalesce((
+               select sum(r.valor_centavos) from refunds r
+                where r.order_id = o.id and r.tenant_id = o.tenant_id and r.status = 'succeeded'), 0)), 0)::bigint as valor
+        from orders o
+       where ${PAGOS} and o.status = 'chargeback'
     `);
 
     const repasses = await q(sql`
@@ -255,7 +267,7 @@ export async function montarPrestacaoDeContas(
              count(*) filter (where t.entradas_count > 0)::int as entraram
         from tickets t join ticket_types tt on tt.id = t.ticket_type_id and tt.tenant_id = t.tenant_id
        where t.tenant_id = ${tenantId} and t.event_id = ${eventId}
-       group by tt.nome, tt.ordem order by tt.ordem
+       group by tt.id, tt.nome, tt.ordem order by tt.ordem, tt.nome
     `);
 
     const porAparelho = await q(sql`
@@ -310,7 +322,9 @@ export async function montarPrestacaoDeContas(
     for (const u of us) nomes.set(u.id, u.nome);
   }
 
-  const noite = await curvaDaNoite(tenantId, eventId);
+  // Sem registro de saída, "pessoas dentro" só cresce: não é lotação.
+  const controlaSaida = r.ev.controla_saida === true;
+  const noite = controlaSaida ? await curvaDaNoite(tenantId, eventId) : [];
   const pico = noite.reduce<{ dentro: number; em: Date | null }>(
     (m, p) => (p.dentro > m.dentro ? { dentro: p.dentro, em: p.em } : m),
     { dentro: 0, em: null },
@@ -352,6 +366,7 @@ export async function montarPrestacaoDeContas(
         tipo: String(l.tipo),
         precoCentavos: n(l.preco_centavos),
         vendidos: n(l.vendidos),
+        cortesias: n(l.cortesias),
         brutoCentavos: n(l.bruto),
         ativos: n(l.ativos),
         cancelados: n(l.cancelados),
@@ -383,7 +398,6 @@ export async function montarPrestacaoDeContas(
       chargebacks: {
         quantidade: n(r.cb.quantidade),
         valorCentavos: n(r.cb.valor),
-        perdidosCentavos: n(r.cb.perdidos),
       },
       repasses: r.repasses.map((l) => ({
         tranche: String(l.tranche),
@@ -422,8 +436,8 @@ export async function montarPrestacaoDeContas(
       registradosOffline: n(r.mov.offline),
       primeiraEntrada: d(r.mov.primeira),
       ultimaEntrada: d(r.mov.ultima),
-      picoLotacao: pico.dentro,
-      picoEm: pico.em,
+      picoLotacao: controlaSaida ? pico.dentro : null,
+      picoEm: controlaSaida ? pico.em : null,
       porTipo: r.portariaPorTipo.map((l) => ({ nome: String(l.nome), ativos: n(l.ativos), entraram: n(l.entraram) })),
       porAparelho: r.porAparelho.map((l) => ({
         aparelho: String(l.aparelho),
@@ -531,9 +545,37 @@ export function reaisPlanilha(c: number): string {
   return `${neg ? '-' : ''}${inteiros},${(abs % 100).toString().padStart(2, '0')}`;
 }
 
+export const NAO_MEDIDO = 'não medido (evento sem controle de saída)';
+
+/** "23h00–23h15" no horário de Brasília: o pico é medido em faixas de 15 minutos. */
+export function faixaDoPico(inicio: Date): string {
+  const h = (x: Date) =>
+    x.toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit' }).replace(':', 'h');
+  const data = inicio.toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+  return `${data} ${h(inicio)}–${h(new Date(inicio.getTime() + 15 * 60_000))}`;
+}
+
 /** Basis points → "12,34%". */
 export function percentual(bps: number): string {
   return `${Math.trunc(bps / 100)},${(bps % 100).toString().padStart(2, '0')}%`;
+}
+
+/** Valor já formatado como número (dinheiro): vai para a célula sem proteção. */
+type Numero = { numero: string };
+type Celula = string | number | Numero;
+const rs = (c: number): Numero => ({ numero: reaisPlanilha(c) });
+
+/**
+ * Célula de CSV. Texto que começa com `= + - @`, tab ou CR seria lido pelo
+ * Excel/LibreOffice como fórmula (CSV injection): um título de evento ou nome
+ * de lista vira comando. Esse texto recebe um apóstrofo na frente e vai entre
+ * aspas. Número e dinheiro (`Numero`) passam como estão — "-1.234,56" é número.
+ */
+export function celulaCsv(v: Celula): string {
+  if (typeof v === 'number') return String(v);
+  if (typeof v === 'object') return v.numero;
+  if (/^[=+\-@\t\r]/.test(v)) return `"'${v.replaceAll('"', '""')}"`;
+  return /[";\n\r]/.test(v) ? `"${v.replaceAll('"', '""')}"` : v;
 }
 
 /**
@@ -541,14 +583,10 @@ export function percentual(bps: number): string {
  * direto), em blocos com título — a contabilidade confere e recalcula.
  */
 export function prestacaoEmCsv(p: PrestacaoDeContas, codigo: string): string {
-  const celula = (v: string | number) => {
-    const s = String(v);
-    return /[";\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
-  };
   const dt = (x: Date | null) =>
     x ? x.toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }) : '';
-  const out: (string | number)[][] = [];
-  const bloco = (titulo: string, cab: string[], linhas: (string | number)[][]) => {
+  const out: Celula[][] = [];
+  const bloco = (titulo: string, cab: string[], linhas: Celula[][]) => {
     out.push([titulo]);
     out.push(cab);
     out.push(...linhas);
@@ -569,37 +607,37 @@ export function prestacaoEmCsv(p: PrestacaoDeContas, codigo: string): string {
     ['Código de verificação', codigo],
   ]);
 
-  bloco('VENDAS POR TIPO DE INGRESSO', ['Ingresso', 'Lote', 'Categoria', 'Preço (R$)', 'Vendidos', 'Bruto (R$)', 'Válidos', 'Cancelados'],
+  bloco('VENDAS POR TIPO DE INGRESSO', ['Ingresso', 'Lote', 'Categoria', 'Preço (R$)', 'Vendidos', 'Cortesias e listas', 'Bruto (R$)', 'Válidos', 'Cancelados'],
     p.vendas.porTipo.map((t) => [
-      t.nome, t.lote ?? '', ROTULO_TIPO_INGRESSO[t.tipo] ?? t.tipo, reaisPlanilha(t.precoCentavos),
-      t.vendidos, reaisPlanilha(t.brutoCentavos), t.ativos, t.cancelados,
+      t.nome, t.lote ?? '', ROTULO_TIPO_INGRESSO[t.tipo] ?? t.tipo, rs(t.precoCentavos),
+      t.vendidos, t.cortesias, rs(t.brutoCentavos), t.ativos, t.cancelados,
     ]));
 
   bloco('VENDAS POR CANAL E MEIO DE PAGAMENTO', ['Canal', 'Meio', 'Pedidos', 'Ingressos', 'Bruto (R$)'],
     p.vendas.porCanal.map((c) => [
-      ROTULO_CANAL[c.canal] ?? c.canal, ROTULO_MEIO[c.meio] ?? c.meio, c.pedidos, c.ingressos, reaisPlanilha(c.brutoCentavos),
+      ROTULO_CANAL[c.canal] ?? c.canal, ROTULO_MEIO[c.meio] ?? c.meio, c.pedidos, c.ingressos, rs(c.brutoCentavos),
     ]));
 
   const f = p.financeiro;
   bloco('FINANCEIRO', ['Item', 'Valor (R$)'], [
     ['Pedidos pagos', f.pedidosPagos],
-    ['Bruto total', reaisPlanilha(f.brutoCentavos)],
-    ['Bruto online', reaisPlanilha(f.brutoOnlineCentavos)],
-    ['Bruto bilheteria', reaisPlanilha(f.brutoBilheteriaCentavos)],
-    ['Descontos (cupons)', reaisPlanilha(f.descontosCentavos)],
-    ['Taxa de conveniência', reaisPlanilha(f.convenienciaCentavos)],
-    ['Parcela da plataforma (conveniência + comissão)', reaisPlanilha(f.operadorCentavos)],
-    ['Parcela do produtor', reaisPlanilha(f.produtorCentavos)],
-    ['Devoluções concluídas', reaisPlanilha(f.devolucoes.valorCentavos)],
-    ['Devoluções em andamento', reaisPlanilha(f.devolucoes.emAndamentoCentavos)],
-    ['Contestações de cartão (chargeback)', reaisPlanilha(f.chargebacks.valorCentavos)],
-    ['Contestações perdidas', reaisPlanilha(f.chargebacks.perdidosCentavos)],
+    ['Bruto total', rs(f.brutoCentavos)],
+    ['Bruto online', rs(f.brutoOnlineCentavos)],
+    ['Bruto bilheteria', rs(f.brutoBilheteriaCentavos)],
+    ['Descontos (cupons)', rs(f.descontosCentavos)],
+    ['Taxa de conveniência', rs(f.convenienciaCentavos)],
+    ['Parcela da plataforma (conveniência + comissão)', rs(f.operadorCentavos)],
+    ['Parcela do produtor', rs(f.produtorCentavos)],
+    ['Devoluções concluídas', rs(f.devolucoes.valorCentavos)],
+    ['Devoluções em andamento', rs(f.devolucoes.emAndamentoCentavos)],
+    ['Contestações de cartão (chargeback) — pedidos', f.chargebacks.quantidade],
+    ['Contestações de cartão (chargeback) — valor', rs(f.chargebacks.valorCentavos)],
   ]);
 
   bloco('REPASSES AO PRODUTOR', ['Parcela', 'Meio', 'Situação', 'Data prevista', 'Data efetiva', 'Liberado (R$)', 'Retido (R$)'],
     f.repasses.map((r) => [
       r.tranche, r.metodo, ROTULO_REPASSE[r.status] ?? r.status, dt(r.dataPrevista), dt(r.dataEfetiva),
-      reaisPlanilha(r.liberadoCentavos), reaisPlanilha(r.retidoCentavos),
+      rs(r.liberadoCentavos), rs(r.retidoCentavos),
     ]));
 
   bloco('MEIA-ENTRADA E CATEGORIAS', ['Categoria', 'Ingressos válidos'],
@@ -620,8 +658,8 @@ export function prestacaoEmCsv(p: PrestacaoDeContas, codigo: string): string {
     ['Registrados sem internet (sincronizados depois)', pt.registradosOffline],
     ['Primeira entrada', dt(pt.primeiraEntrada)],
     ['Última entrada', dt(pt.ultimaEntrada)],
-    ['Pico de lotação (pessoas dentro)', pt.picoLotacao],
-    ['Horário do pico', dt(pt.picoEm)],
+    ['Pico de lotação (pessoas dentro)', pt.picoLotacao ?? NAO_MEDIDO],
+    ['Faixa do pico (15 min)', pt.picoEm ? faixaDoPico(pt.picoEm) : ''],
   ]);
 
   bloco('CHECK-INS POR TIPO DE INGRESSO', ['Ingresso', 'Válidos', 'Entraram'],
@@ -634,12 +672,12 @@ export function prestacaoEmCsv(p: PrestacaoDeContas, codigo: string): string {
   bloco('ESTORNOS DO EVENTO', ['Data', 'Problema', 'Modalidade', 'Percentual', 'Situação', 'Pedidos', 'Valor (R$)', 'Relato'],
     p.ocorrencias.estornos.map((e) => [
       dt(e.em), e.problema, e.modalidade, e.percentualBps === null ? '' : percentual(e.percentualBps), e.status,
-      e.pedidos, reaisPlanilha(e.valorCentavos), e.justificativa,
+      e.pedidos, rs(e.valorCentavos), e.justificativa,
     ]));
   bloco('SOLICITAÇÕES DE COMPRADORES', ['Tipo', 'Situação', 'Quantidade'],
     p.ocorrencias.solicitacoes.map((s) => [s.tipo, s.status, s.quantidade]));
   bloco('OUTROS', ['Item', 'Valor'], [['Transferências de titularidade', p.ocorrencias.transferencias]]);
 
   // BOM: o Excel reconhece acentos.
-  return '﻿' + out.map((l) => l.map(celula).join(';')).join('\r\n');
+  return '﻿' + out.map((l) => l.map(celulaCsv).join(';')).join('\r\n');
 }

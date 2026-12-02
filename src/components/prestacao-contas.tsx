@@ -6,9 +6,10 @@
  * meio de uma linha. Na tela, é o mesmo documento que sai no PDF.
  */
 import { formatarCnpj } from '@/domain/cpf';
-import { dataCurta, hora } from '@/lib/datas';
 import { formatarBRL } from '@/lib/money';
 import {
+  faixaDoPico,
+  NAO_MEDIDO,
   percentual,
   ROTULO_CANAL,
   ROTULO_MEIO,
@@ -39,7 +40,13 @@ const ROTULO_ESTORNO: Record<string, string> = {
   concluido_com_falhas: 'Concluído com falhas',
 };
 
-const dh = (d: Date | null) => (d ? `${dataCurta(d)} ${hora(d)}` : '—');
+/** Documento que sai para órgão público: data sempre com ano, no horário de Brasília. */
+const BRASILIA = { timeZone: 'America/Sao_Paulo' } as const;
+const dia = (d: Date) => d.toLocaleDateString('pt-BR', BRASILIA);
+const dh = (d: Date | null) =>
+  d
+    ? `${dia(d)} ${d.toLocaleTimeString('pt-BR', { ...BRASILIA, hour: '2-digit', minute: '2-digit' }).replace(':', 'h')}`
+    : '—';
 
 function Secao({ titulo, children }: { titulo: string; children: React.ReactNode }) {
   return (
@@ -182,7 +189,7 @@ export function DocumentoPrestacaoDeContas({
             ['Comparecimento', percentual(pt.comparecimentoBps)],
             ['Reentradas', pt.reentradas],
             ['Saídas registradas', pt.saidas],
-            ['Pico de lotação', pt.picoEm ? `${pt.picoLotacao} às ${hora(pt.picoEm)}` : '—'],
+            ['Pico de lotação', pt.picoLotacao === null ? NAO_MEDIDO : pt.picoEm ? `${pt.picoLotacao} pessoas (${faixaDoPico(pt.picoEm)})` : '—'],
             ['Registrados sem internet', pt.registradosOffline],
             ['Primeira entrada', dh(pt.primeiraEntrada)],
             ['Última entrada', dh(pt.ultimaEntrada)],
@@ -221,8 +228,8 @@ export function DocumentoPrestacaoDeContas({
 
       <Secao titulo="Vendas por tipo de ingresso (borderô)">
         <Tabela
-          cab={['Ingresso', 'Lote', 'Categoria', 'Preço', 'Vendidos', 'Bruto', 'Válidos', 'Cancelados']}
-          direita={[3, 4, 5, 6, 7]}
+          cab={['Ingresso', 'Lote', 'Categoria', 'Preço', 'Vendidos', 'Cortesias e listas', 'Bruto', 'Válidos', 'Cancelados']}
+          direita={[3, 4, 5, 6, 7, 8]}
           linhas={[
             ...p.vendas.porTipo.map((t) => [
               t.nome,
@@ -230,11 +237,12 @@ export function DocumentoPrestacaoDeContas({
               ROTULO_TIPO_INGRESSO[t.tipo] ?? t.tipo,
               formatarBRL(t.precoCentavos),
               t.vendidos,
+              t.cortesias,
               formatarBRL(t.brutoCentavos),
               t.ativos,
               t.cancelados,
             ]),
-            ['Total', '', '', '', totalVendidos, formatarBRL(p.vendas.porTipo.reduce((s, t) => s + t.brutoCentavos, 0)), '', ''],
+            ['Total', '', '', '', totalVendidos, p.vendas.porTipo.reduce((s, t) => s + t.cortesias, 0), formatarBRL(p.vendas.porTipo.reduce((s, t) => s + t.brutoCentavos, 0)), '', ''],
           ]}
         />
         <h3 className="mt-5 text-xs font-semibold uppercase text-neutral-600">Por canal e meio de pagamento</h3>
@@ -268,8 +276,7 @@ export function DocumentoPrestacaoDeContas({
             ['Parcela do produtor', formatarBRL(f.produtorCentavos)],
             ['Devoluções concluídas', `${formatarBRL(f.devolucoes.valorCentavos)} (${f.devolucoes.quantidade})`],
             ['Devoluções em andamento', formatarBRL(f.devolucoes.emAndamentoCentavos)],
-            ['Contestações de cartão', `${formatarBRL(f.chargebacks.valorCentavos)} (${f.chargebacks.quantidade})`],
-            ['Contestações perdidas', formatarBRL(f.chargebacks.perdidosCentavos)],
+            ['Contestações de cartão (chargeback)', `${formatarBRL(f.chargebacks.valorCentavos)} (${f.chargebacks.quantidade} pedidos)`],
           ]}
         />
         <p className="mt-2 text-xs text-neutral-600">
@@ -285,8 +292,8 @@ export function DocumentoPrestacaoDeContas({
             r.tranche === 'principal' ? 'Principal' : 'Reserva',
             ROTULO_MEIO[r.metodo] ?? r.metodo,
             ROTULO_REPASSE[r.status] ?? r.status,
-            r.dataPrevista ? dataCurta(r.dataPrevista) : '—',
-            r.dataEfetiva ? dataCurta(r.dataEfetiva) : '—',
+            r.dataPrevista ? dia(r.dataPrevista) : '—',
+            r.dataEfetiva ? dia(r.dataEfetiva) : '—',
             formatarBRL(r.liberadoCentavos),
             formatarBRL(r.retidoCentavos),
           ])}

@@ -56,9 +56,9 @@ beforeAll(async () => {
     values (${tenantId}, 'Salão', 'São Paulo', 'SP', 800) returning id
   `);
   const [e] = await linhas(sql`
-    insert into events (tenant_id, venue_id, slug, titulo, data_inicio, data_fim, capacidade, status)
+    insert into events (tenant_id, venue_id, slug, titulo, data_inicio, data_fim, capacidade, status, controla_saida)
     values (${tenantId}, ${v!.id as string}, ${`ev-pc-${sufixo}`}, 'Festa das Contas',
-            now() - interval '1 day', now() - interval '1 day' + interval '6 hours', 500, 'encerrado')
+            now() - interval '1 day', now() - interval '1 day' + interval '6 hours', 500, 'encerrado', true)
     returning id
   `);
   eventId = e!.id as string;
@@ -203,5 +203,90 @@ describe('prestação de contas do evento', () => {
     expect(reaisPlanilha(123_456_789)).toBe('1.234.567,89');
     expect(reaisPlanilha(5)).toBe('0,05');
     expect(reaisPlanilha(-1_050)).toBe('-10,50');
+  });
+});
+
+describe('regressões da revisão (revisor-dinheiro)', () => {
+  let ev2: string;
+  let listaNome: string;
+
+  beforeAll(async () => {
+    const [v] = await linhas(sql`select id from venues where tenant_id = ${tenantId} limit 1`);
+    // Título malicioso e evento SEM controle de saída (o padrão).
+    const [e] = await linhas(sql`
+      insert into events (tenant_id, venue_id, slug, titulo, data_inicio, data_fim, capacidade, status)
+      values (${tenantId}, ${v!.id as string}, ${`ev-pc2-${sufixo}`}, '=1+1',
+              now() - interval '1 day', now() - interval '1 day' + interval '6 hours', 500, 'encerrado')
+      returning id
+    `);
+    ev2 = e!.id as string;
+    const [tt] = await linhas(sql`
+      insert into ticket_types (tenant_id, event_id, nome, preco_centavos, quantidade_total, vendas_inicio, vendas_fim)
+      values (${tenantId}, ${ev2}, 'Pista', 10000, 100, now() - interval '10 days', now() - interval '2 days')
+      returning id
+    `);
+    listaNome = '@SUM(1+1)';
+    await db.execute(sql`insert into guest_lists (tenant_id, event_id, nome, cota) values (${tenantId}, ${ev2}, ${listaNome}, 10)`);
+
+    const pedido = async (num: number, total: number, status: string, canal: string, externo: string | null) => {
+      const [o] = await linhas(sql`
+        insert into orders (tenant_id, event_id, numero, comprador_nome, comprador_email, comprador_cpf,
+                            subtotal_centavos, conveniencia_centavos, total_centavos,
+                            valor_produtor_centavos, valor_operador_centavos,
+                            taxa_conveniencia_bps_snapshot, comissao_bps_snapshot, status, idempotency_key,
+                            canal, metodo_externo, metodo, provider_transaction_id, pago_em)
+        values (${tenantId}, ${ev2}, ${num}, 'X', 'x@t.local', '52998224725', ${total}, 0, ${total}, ${total}, 0, 0, 0,
+                ${status}, ${`pc2_${sufixo}_${num}`}, ${canal}, ${externo},
+                ${canal === 'online' ? 'pix' : null}, ${canal === 'online' ? `fake_pc2_${sufixo}_${num}` : null},
+                now() - interval '3 days')
+        returning id
+      `);
+      await db.execute(sql`
+        insert into order_items (tenant_id, order_id, ticket_type_id, quantidade, preco_unitario_centavos_snapshot)
+        values (${tenantId}, ${o!.id as string}, ${tt!.id as string}, 1, ${total})
+      `);
+      const [tk] = await linhas(sql`
+        insert into tickets (tenant_id, event_id, order_id, ticket_type_id, codigo, token_hash, titular_nome, status,
+                             entradas_count, checked_in_em, ultima_entrada_em, dentro)
+        values (${tenantId}, ${ev2}, ${o!.id as string}, ${tt!.id as string}, ${`PD${sufixo}${num}`.toUpperCase()},
+                ${`h_pc2_${sufixo}_${num}`}, 'X', 'usado', 1, now() - interval '1 day', now() - interval '1 day', true)
+        returning id
+      `);
+      await db.execute(sql`
+        insert into ticket_movimentos (tenant_id, event_id, ticket_id, tipo, em)
+        values (${tenantId}, ${ev2}, ${tk!.id as string}, 'entrada', now() - interval '1 day')
+      `);
+    };
+    await pedido(101, 10_000, 'paid', 'online', null);
+    await pedido(102, 11_000, 'chargeback', 'online', null); // contestado, sem linha em `chargebacks`
+    await pedido(103, 0, 'paid', 'lista', 'cortesia'); // convidado da lista
+  });
+
+  it('contestação vem do status do pedido, como no Financeiro', async () => {
+    const p = (await montarPrestacaoDeContas(tenantId, ev2))!;
+    expect(p.financeiro.chargebacks).toEqual({ quantidade: 1, valorCentavos: 11_000 });
+  });
+
+  it('convidado de lista e cortesia não contam como pedido pago nem ingresso vendido', async () => {
+    const p = (await montarPrestacaoDeContas(tenantId, ev2))!;
+    expect(p.financeiro.pedidosPagos).toBe(2);
+    expect(p.vendas.porTipo[0]).toMatchObject({ vendidos: 2, cortesias: 1 });
+  });
+
+  it('sem controle de saída, o pico de lotação não é medido', async () => {
+    const p = (await montarPrestacaoDeContas(tenantId, ev2))!;
+    expect(p.portaria.checkIns).toBe(3);
+    expect(p.portaria.picoLotacao).toBeNull();
+    expect(prestacaoEmCsv(p, 'X')).toContain('não medido');
+  });
+
+  it('texto que começa com = + - @ não vira fórmula no Excel', async () => {
+    const p = (await montarPrestacaoDeContas(tenantId, ev2))!;
+    const csv = prestacaoEmCsv(p, 'X');
+    expect(csv).toContain(`Evento;"'=1+1"`);
+    expect(csv).toContain(`"'${listaNome}"`);
+    expect(csv).not.toMatch(/(^|;)[=+@]/m);
+    // Número negativo continua número.
+    expect(csv).not.toContain("'-");
   });
 });

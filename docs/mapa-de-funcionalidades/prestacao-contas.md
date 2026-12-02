@@ -31,6 +31,11 @@ produtor → Eventos → **Prestação de contas**.
   aparece e o endereço responde "não encontrado".
 - Evento de outro produtor: "não encontrado".
 - Nenhum nome, e-mail ou CPF de comprador no PDF ou na planilha.
+- Evento sem controle de saída: pico de lotação aparece como "não medido".
+- Convidados de lista e cortesias ficam na coluna "Cortesias e listas", fora
+  de "Vendidos" e de "pedidos pagos".
+- Evento cujo título começa com `=`: na planilha aparece como texto, não como
+  fórmula.
 
 ## Teste E2E
 

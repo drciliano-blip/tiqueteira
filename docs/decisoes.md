@@ -1438,3 +1438,19 @@ portaria); faltava o documento.
 **Limite conhecido.** Leituras recusadas na porta (ingresso já usado,
 inválido) não são gravadas hoje; o relatório conta só passagens. Gravar as
 recusas é uma mudança na portaria, a decidir.
+
+**Correções da revisão independente (antes de publicar).**
+
+- **Planilha sem fórmula:** texto que começa com `= + - @`, tab ou CR (título
+  de evento, nome de lista) sai com apóstrofo e entre aspas — senão o Excel o
+  executa como fórmula (CSV injection). Número e dinheiro passam como estão.
+- **Contestação pelo status do pedido** (`chargeback`), como o Financeiro e o
+  repasse: total menos o já devolvido. A tabela `chargebacks` não é preenchida
+  em produção e daria sempre zero.
+- **Cortesia e lista não são venda:** pedidos do canal `lista` ou com meio
+  `cortesia` ficam fora de "pedidos pagos" e de "vendidos", e aparecem numa
+  coluna própria ("Cortesias e listas") no borderô.
+- **Pico de lotação só com controle de saída.** Sem saída registrada, "pessoas
+  dentro" só cresce; o relatório diz "não medido" em vez de um número falso.
+  Quando medido, mostra a faixa de 15 minutos do pico.
+- **Datas com ano** no documento, horário de Brasília.
