@@ -4,6 +4,7 @@ import { notFound } from 'next/navigation';
 import { z } from 'zod';
 
 import { formatarCnpj } from '@/domain/cpf';
+import { dataCurta } from '@/lib/datas';
 import { produtor } from '@/lib/admin';
 import { salvarKyc, salvarTaxas } from '../../acoes';
 import { CAMPO_ADMIN, FormAcao, Motivo } from '../../form-acao';
@@ -45,6 +46,32 @@ export default async function Produtor({ params }: { params: Promise<{ tenantId:
             </li>
           ))}
         </ul>
+      </section>
+
+      <section className="mt-6">
+        <h2 className="text-xs font-semibold uppercase tracking-wide text-faint">Eventos</h2>
+        {r.eventos.length === 0 ? (
+          <p className="mt-2 text-sm text-muted">Nenhum evento.</p>
+        ) : (
+          <ul className="mt-2 space-y-1 text-sm">
+            {r.eventos.map((ev) => (
+              <li key={ev.id as string} className="flex flex-wrap items-baseline justify-between gap-2">
+                <span>
+                  {ev.titulo as string}{' '}
+                  <span className="text-faint">
+                    · {dataCurta(new Date(String(ev.data_inicio)))} · {ev.status as string}
+                  </span>
+                </span>
+                <Link
+                  href={`/admin/produtores/${t.id}/eventos/${ev.id as string}/prestacao-de-contas`}
+                  className="text-xs text-accent"
+                >
+                  Prestação de contas
+                </Link>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
 
       <div className="mt-8 grid gap-6 lg:grid-cols-2">

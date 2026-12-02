@@ -1397,3 +1397,62 @@ reenfileirada. A tela de saúde alerta devolução sem confirmação há 1 hora.
 
 **Depende do e-mail transacional** (`RESEND_API_KEY`): sem ele, o link é só
 registrado no log do servidor.
+
+## ADR-028 — Prestação de contas do evento
+
+**Data:** 2026-12-02
+**Status:** aceita
+
+**Contexto.** Produtor precisa prestar contas do evento a órgão público,
+sócio, patrocinador ou cliente. As plataformas do mercado mostram números em
+tela, mas não emitem um documento — foi o caso concreto que motivou a
+funcionalidade. Os números já existiam espalhados (relatórios, financeiro,
+portaria); faltava o documento.
+
+**Decisão.**
+
+- **Um documento, duas saídas:** página desenhada para A4 (o navegador salva
+  em PDF, sem biblioteca nova) e planilha CSV com `;` e BOM, que o Excel em
+  português abre direto. Mesmos números nas duas.
+- **Conteúdo:** identificação (evento, local, capacidades, razão social e
+  CNPJ), **portaria com check-ins em destaque** (entradas registradas, pessoas
+  únicas, reentradas, saídas, não comparecimento, pico de lotação, registros
+  sem internet, por tipo, por aparelho e por operador), borderô por tipo e por
+  canal/meio, financeiro (bruto, conveniência, parcelas, devoluções,
+  contestações, repasses), meia-entrada, cortesias e listas, ocorrências
+  (cancelamento, estornos com o relato, solicitações, transferências).
+- **Sem dado pessoal de comprador.** O documento sai por e-mail a terceiros;
+  só totais. Nome de operador de portaria aparece (é equipe do produtor). A
+  lista nominal continua na tela Público, com permissão e trilha próprias.
+- **Quem emite:** só o **dono** do produtor (`owner`) e a **plataforma**,
+  quando solicitada (`/admin/produtores/<id>/eventos/<id>/prestacao-de-contas`).
+  Terceiros não acessam: recebem o arquivo.
+- **Cada emissão vai para o `audit_log`** (`prestacao_contas_emitida`): quem,
+  quando, formato, se foi a plataforma, e um **código de verificação** — os 16
+  primeiros hexadecimais do SHA-256 do conteúdo daquela emissão. Um PDF
+  apresentado por terceiro pode ser conferido contra a trilha.
+- **Leitura sob RLS** (`withTenant`), com `tenant_id` explícito em toda
+  consulta. Nomes de operador vêm pelo papel de serviço, só pelos ids que o
+  evento registrou (`users` não é legível pela aplicação).
+
+**Limite conhecido.** Leituras recusadas na porta (ingresso já usado,
+inválido) não são gravadas hoje; o relatório conta só passagens. Gravar as
+recusas é uma mudança na portaria, a decidir.
+
+**Correções da revisão independente (antes de publicar).**
+
+- **Planilha sem fórmula:** texto que começa com `= + - @`, tab ou CR (título
+  de evento, nome de lista) sai com apóstrofo e entre aspas — senão o Excel o
+  executa como fórmula (CSV injection). Número e dinheiro passam como estão.
+- **Contestação pelo status do pedido** (`chargeback`), como o Financeiro e o
+  repasse: total menos o já devolvido. A tabela `chargebacks` não é preenchida
+  em produção e daria sempre zero.
+- **Cortesia e lista não são venda:** pedidos do canal `lista` ou com meio
+  `cortesia` ficam fora de "pedidos pagos" e de "vendidos", e aparecem numa
+  coluna própria ("Cortesias e listas") no borderô, contada por ingresso
+  emitido (o convidado de lista não grava `order_items`). A tabela por canal
+  mostra só vendas e fecha com "pedidos pagos".
+- **Pico de lotação só com controle de saída.** Sem saída registrada, "pessoas
+  dentro" só cresce; o relatório diz "não medido" em vez de um número falso.
+  Quando medido, mostra a faixa de 15 minutos do pico.
+- **Datas com ano** no documento, horário de Brasília.
