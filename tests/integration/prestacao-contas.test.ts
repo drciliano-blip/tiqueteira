@@ -12,6 +12,7 @@ import postgres from 'postgres';
 
 import * as schema from '@/db/schema';
 import {
+  celulaCsv,
   codigoDeVerificacao,
   montarPrestacaoDeContas,
   prestacaoEmCsv,
@@ -241,10 +242,13 @@ describe('regressões da revisão (revisor-dinheiro)', () => {
                 now() - interval '3 days')
         returning id
       `);
-      await db.execute(sql`
-        insert into order_items (tenant_id, order_id, ticket_type_id, quantidade, preco_unitario_centavos_snapshot)
-        values (${tenantId}, ${o!.id as string}, ${tt!.id as string}, 1, ${total})
-      `);
+      // Como em produção (lib/listas.ts): convidado de lista não grava order_items.
+      if (canal !== 'lista') {
+        await db.execute(sql`
+          insert into order_items (tenant_id, order_id, ticket_type_id, quantidade, preco_unitario_centavos_snapshot)
+          values (${tenantId}, ${o!.id as string}, ${tt!.id as string}, 1, ${total})
+        `);
+      }
       const [tk] = await linhas(sql`
         insert into tickets (tenant_id, event_id, order_id, ticket_type_id, codigo, token_hash, titular_nome, status,
                              entradas_count, checked_in_em, ultima_entrada_em, dentro)
@@ -265,6 +269,16 @@ describe('regressões da revisão (revisor-dinheiro)', () => {
   it('contestação vem do status do pedido, como no Financeiro', async () => {
     const p = (await montarPrestacaoDeContas(tenantId, ev2))!;
     expect(p.financeiro.chargebacks).toEqual({ quantidade: 1, valorCentavos: 11_000 });
+  });
+
+  it('contestação desconta o que já tinha sido devolvido', async () => {
+    const [o] = await linhas(sql`select id from orders where tenant_id = ${tenantId} and event_id = ${ev2} and numero = 102`);
+    await db.execute(sql`
+      insert into refunds (tenant_id, order_id, motivo, valor_centavos, status, idempotency_key)
+      values (${tenantId}, ${o!.id as string}, 'buyer_request', 1_000, 'succeeded', ${`rf-pc2-${sufixo}`})
+    `);
+    const p = (await montarPrestacaoDeContas(tenantId, ev2))!;
+    expect(p.financeiro.chargebacks).toEqual({ quantidade: 1, valorCentavos: 10_000 });
   });
 
   it('convidado de lista e cortesia não contam como pedido pago nem ingresso vendido', async () => {
@@ -288,5 +302,18 @@ describe('regressões da revisão (revisor-dinheiro)', () => {
     expect(csv).not.toMatch(/(^|;)[=+@]/m);
     // Número negativo continua número.
     expect(csv).not.toContain("'-");
+  });
+
+  it('celulaCsv: texto perigoso vira texto; dinheiro negativo continua número', () => {
+    expect(celulaCsv('+5')).toBe(`"'+5"`);
+    expect(celulaCsv('-x')).toBe(`"'-x"`);
+    expect(celulaCsv('\tA')).toBe(`"'\tA"`);
+    expect(celulaCsv({ numero: reaisPlanilha(-12_345) })).toBe('-123,45');
+    expect(celulaCsv(-3)).toBe('-3');
+  });
+
+  it('tabela por canal fecha com pedidos pagos', async () => {
+    const p = (await montarPrestacaoDeContas(tenantId, ev2))!;
+    expect(p.vendas.porCanal.reduce((s, c) => s + c.pedidos, 0)).toBe(p.financeiro.pedidosPagos);
   });
 });

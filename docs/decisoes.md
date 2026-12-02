@@ -1449,7 +1449,9 @@ recusas é uma mudança na portaria, a decidir.
   em produção e daria sempre zero.
 - **Cortesia e lista não são venda:** pedidos do canal `lista` ou com meio
   `cortesia` ficam fora de "pedidos pagos" e de "vendidos", e aparecem numa
-  coluna própria ("Cortesias e listas") no borderô.
+  coluna própria ("Cortesias e listas") no borderô, contada por ingresso
+  emitido (o convidado de lista não grava `order_items`). A tabela por canal
+  mostra só vendas e fecha com "pedidos pagos".
 - **Pico de lotação só com controle de saída.** Sem saída registrada, "pessoas
   dentro" só cresce; o relatório diz "não medido" em vez de um número falso.
   Quando medido, mostra a faixa de 15 minutos do pico.

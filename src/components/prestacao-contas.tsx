@@ -245,7 +245,7 @@ export function DocumentoPrestacaoDeContas({
             ['Total', '', '', '', totalVendidos, p.vendas.porTipo.reduce((s, t) => s + t.cortesias, 0), formatarBRL(p.vendas.porTipo.reduce((s, t) => s + t.brutoCentavos, 0)), '', ''],
           ]}
         />
-        <h3 className="mt-5 text-xs font-semibold uppercase text-neutral-600">Por canal e meio de pagamento</h3>
+        <h3 className="mt-5 text-xs font-semibold uppercase text-neutral-600">Por canal e meio de pagamento (só vendas; cortesias e listas no borderô acima)</h3>
         <Tabela
           cab={['Canal', 'Meio', 'Pedidos', 'Ingressos', 'Valor']}
           direita={[2, 3, 4]}

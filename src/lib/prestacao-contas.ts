@@ -157,8 +157,9 @@ export async function montarPrestacaoDeContas(
       select tt.nome, tt.lote, tt.tipo, tt.preco_centavos,
              coalesce((select sum(oi.quantidade) from order_items oi join orders o on o.id = oi.order_id
                         where oi.ticket_type_id = tt.id and ${PAGOS} and not ${CORTESIA}), 0)::int as vendidos,
-             coalesce((select sum(oi.quantidade) from order_items oi join orders o on o.id = oi.order_id
-                        where oi.ticket_type_id = tt.id and ${PAGOS} and ${CORTESIA}), 0)::int as cortesias,
+             -- Por ingresso emitido: o convidado de lista não grava order_items (lib/listas.ts).
+             (select count(*) from tickets t join orders o on o.id = t.order_id and o.tenant_id = t.tenant_id
+               where t.ticket_type_id = tt.id and ${PAGOS} and ${CORTESIA})::int as cortesias,
              coalesce((select sum(oi.quantidade * oi.preco_unitario_centavos_snapshot)
                          from order_items oi join orders o on o.id = oi.order_id
                         where oi.ticket_type_id = tt.id and ${PAGOS} and not ${CORTESIA}), 0)::bigint as bruto,
@@ -178,7 +179,7 @@ export async function montarPrestacaoDeContas(
              coalesce(sum((select sum(oi.quantidade) from order_items oi where oi.order_id = o.id)), 0)::int as ingressos,
              coalesce(sum(o.total_centavos), 0)::bigint as bruto
         from orders o
-       where ${PAGOS}
+       where ${PAGOS} and not ${CORTESIA} -- cortesia e lista ficam na coluna própria do borderô
        group by 1, 2
        order by 1, 2
     `);
@@ -613,7 +614,7 @@ export function prestacaoEmCsv(p: PrestacaoDeContas, codigo: string): string {
       t.vendidos, t.cortesias, rs(t.brutoCentavos), t.ativos, t.cancelados,
     ]));
 
-  bloco('VENDAS POR CANAL E MEIO DE PAGAMENTO', ['Canal', 'Meio', 'Pedidos', 'Ingressos', 'Bruto (R$)'],
+  bloco('VENDAS POR CANAL E MEIO DE PAGAMENTO (SEM CORTESIAS E LISTAS)', ['Canal', 'Meio', 'Pedidos', 'Ingressos', 'Bruto (R$)'],
     p.vendas.porCanal.map((c) => [
       ROTULO_CANAL[c.canal] ?? c.canal, ROTULO_MEIO[c.meio] ?? c.meio, c.pedidos, c.ingressos, rs(c.brutoCentavos),
     ]));
