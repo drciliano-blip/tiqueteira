@@ -5,6 +5,7 @@ import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 
 import { withTenant } from '@/db/client';
 import { events, orders, ticketTypes, venues } from '@/db/schema';
+import { temPapel } from '@/lib/auth';
 import { tenantAtual } from '@/lib/painel-contexto';
 import { atualizarEvento } from '../../acoes';
 import { FormularioEvento } from '../formulario-evento';
@@ -216,6 +217,14 @@ export default async function EditarEvento({ params }: Props) {
           >
             Relatórios
           </Link>
+          {temPapel(ctx.auth, ctx.tenant.id, 'owner') && (
+            <Link
+              href={`/painel/eventos/${evento.id}/prestacao-de-contas`}
+              className="inline-block rounded-botao border border-line-forte px-5 py-3 text-sm font-medium transition hover:border-accent hover:text-accent"
+            >
+              Prestação de contas
+            </Link>
+          )}
           <Link
             href={`/painel/eventos/${evento.id}/estorno`}
             className="inline-block rounded-botao border border-line-forte px-5 py-3 text-sm font-medium transition hover:border-perigo hover:text-perigo"

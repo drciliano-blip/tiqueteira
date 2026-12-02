@@ -45,6 +45,7 @@ O que é · Quem usa · Como chegar (URL) · Dados do seed
 | Compra Pix completa | [compra-pix.md](compra-pix.md) | `tests/e2e/compra-pix.spec.ts` |
 | Estorno do evento inteiro por problema | [estorno-evento.md](estorno-evento.md) | `tests/e2e/estorno-evento.spec.ts` |
 | Minha conta e senha | [senha.md](senha.md) | `tests/e2e/senha.spec.ts` |
+| Prestação de contas do evento | [prestacao-contas.md](prestacao-contas.md) | `tests/e2e/prestacao-contas.spec.ts` |
 | Compra com cartão parcelado | a escrever | a escrever |
 | Portaria: check-in válido, duplicado e inválido | a escrever | a escrever |
 | Cancelamento de evento com reembolso em massa | a escrever | a escrever |

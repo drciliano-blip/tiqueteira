@@ -87,7 +87,11 @@ export async function produtor(id: string) {
     select u.nome, u.email, m.role from memberships m join users u on u.id = m.user_id
      where m.tenant_id = ${id} order by m.role
   `);
-  return { tenant: t, equipe: donos };
+  const eventos = await linhas(sql`
+    select id, titulo, data_inicio, status from events
+     where tenant_id = ${id} order by data_inicio desc limit 50
+  `);
+  return { tenant: t, equipe: donos, eventos };
 }
 
 export type NovasTaxas = {
